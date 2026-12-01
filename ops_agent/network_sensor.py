@@ -62,7 +62,7 @@ class NetworkSensor:
                 self._cursor = int(response["nextSinceTsUs"])
             except:
                 pass
-            time.sleep(2)
+            time.sleep(0.2)
     def drain_events(self) -> list[dict]:
         events: list[dict] = []
         while True:
