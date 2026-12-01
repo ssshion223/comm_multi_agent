@@ -21,8 +21,9 @@ class WorkerGateway:
         return self.ops_agent.get_data()
 
     def route_initialize(self):
-        return self.route_agent.start(self.ops_agent)
+        return self.route_agent.start(self.ops_agent.get_data())
 
     def route_update(self, affected_services):
-        # TODO: route only affected services once RouteAgent supports it.
-        pass
+        data = self.ops_agent.get_data()
+        data["affected_services"] = affected_services
+        return self.route_agent.start(data)
