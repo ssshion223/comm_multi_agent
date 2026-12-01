@@ -4,12 +4,21 @@ class Supervisor:
         pass
     async def decide(self, state: WorkflowState) -> Decision:
         if state["error"] is not None:
-            return Decision("fail")
+            return Decision("call_end")
+
+        if not state["ops_initialized"]:
+            return Decision("call_ops_initialize")
+
+        if not state["route_initialized"]:
+            return Decision("call_route_initialize")
+
+        if not state["event_trigger"]:
+            return Decision("start_event_poll")
         
-        if state["route_result"] is not None:
-            return Decision("finish")
+        if state["event_trigger"]:
+            return Decision("call_ops_update")
 
-        if state["ops_snapshot"] is not None:
-            return Decision("call_route")
+        if state["has_affected_service"]:
+            return Decision("call_route_update")
 
-        return Decision("call_ops")
+        return Decision("call_end")

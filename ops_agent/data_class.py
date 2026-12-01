@@ -58,5 +58,16 @@ class Service:
     src_node_id: str
     dst_node_id: str
     priority: int
+    status: bool
     requirement: QoS
     paths: list[str]
+
+@dataclass
+class Event:
+    type: Literal["link_state_changed", "node_state_changed", "service_state_changed"]
+    node_id: str | None
+    node_online: bool | None
+    link_id: str | None
+    link_up: bool | None
+    params: QoS | None
+    service_id: str | None

@@ -1,5 +1,5 @@
+import aysncio
 from langgraph.graph import END, START, StateGraph
-
 from .data_class import WorkflowState
 from .supervisor import Supervisor
 from .worker_gateway import WorkerGateway
@@ -55,9 +55,25 @@ class WorkflowManager:
         except Exception as error:
             return {"error": str(error)}
 
-    async def run(self):
+    async def _run(self):
         return await self.graph.ainvoke({
             "ops_snapshot": None,
             "route_result": None,
             "error": None,
         })
+
+    async def run_loop(self):
+        state: WorkflowState = {
+            "ops_initialized": False,
+            "route_initialized": False,
+            "total_poll_interval": 2,
+            "event_poll_start": False,
+            "error": None,
+            "action": str,
+            "event_queue": None,
+            "ops_snapshot": None,
+            "has_affected_service": False,
+
+        }
+        state = await self.run(state)
+        await async 

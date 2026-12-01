@@ -1,5 +1,7 @@
 import requests
-from pathlib import Path
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from config.configuration import (
     sim_base_url,
     sim_token,
@@ -13,29 +15,45 @@ class SimClient:
             base_url: str = sim_base_url,
             token: str = sim_token,
             agent_id: str = sim_agent_id,
-            timeout: float = 5
+            timeout: float = 5,
+            max_workers: int = 24,
+            max_queries_persec: float = 80
             ):
-        self.base_url = base_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.headers.update({
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout
+        self._headers = {
             "X-Open-Token": token,
             "X-Agent-Id": agent_id
-        })
-        self.timeout = timeout
-        self.ws = Path(__file__).resolve().parent.parent
-
+        }
+        self._local = threading.local()
+        self._sessions: list[requests.Session] = []
+        self._sessions_lock = threading.Lock()
+        self._query_interval = 1.0 / max_queries_persec
+        self._query_lock = threading.Lock()
+        self._next_query_at = 0.0
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="sim_read"
+        )
     def close(self):
-        self.session.close()
+        self._executor.shutdown(wait=True, cancel_futures=False)
+        with self._sessions_lock:
+            sessions = self._sessions
+            self._sessions = []
+        for session in sessions:
+            session.close()
 
     def get_json(self,
                  path: str,
                  params: dict | None = None
                  ):
-        url = self.base_url + "/" + path.lstrip("/")
-        response = self.session.get(
+        self._wait_query_slot()
+        url = self._base_url + "/" + path.lstrip("/")
+        session = self._get_session()
+        response = session.get(
             url=url,
             params=params,
-            timeout=self.timeout
+            timeout=self._timeout
         )
         response.raise_for_status()
         return response.json()
@@ -44,45 +62,43 @@ class SimClient:
                   path: str,
                   body: dict
                   ):
-        url = self.base_url + "/" + path.lstrip("/")
-        response = self.session.post(
+        url = self._base_url + "/" + path.lstrip("/")
+        session = self._get_session()
+        response = session.post(
             url=url,
             json=body,
-            timeout=self.timeout
+            timeout=self._timeout
         )
         response.raise_for_status()
         return response.json()
-    # def get_topology(self):
-    #     abs_url = self.base_url + "/topology"
-    #     response = self.session.get(abs_url, timeout=self.timeout)
-    #     response.raise_for_status()
-    #     data = response.json()["data"]
-    #     with open(f"{self.ws}/json/topology.json", "w", encoding="utf-8") as f:
-    #         json.dump(data, f, ensure_ascii=False, indent=4)
 
+    def get_json_many(self, path: str, ids: list[str]) -> dict[str, dict]:
+        futures = {
+            _id: self._executor.submit(
+                self.get_json,
+                f"{path.lstrip('/')}/{_id}"
+            )
+            for _id in dict.fromkeys(ids)
+        }
+        results: dict[str, dict] = {}
+        for _id, future in futures.items():
+            results[_id] = future.result()
+        return results
+    
+    def _get_session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(self._headers)
+            self._local.session = session
+            with self._sessions_lock:
+                self._sessions.append(session)
+        return session
 
-    # def get_links(self):
-    #     abs_url = self.base_url + "/links"
-    #     response = self.session.get(abs_url, timeout=self.timeout)
-    #     response.raise_for_status()
-    #     data = response.json()["data"]
-    #     with open(f"{self.ws}/json/links.json", "w", encoding="utf-8") as f:
-    #         json.dump(data, f, ensure_ascii=False, indent=4)
-
-    # def get_services(self):
-    #     abs_url = self.base_url + "/services"
-    #     response = self.session.get(abs_url, timeout=self.timeout)
-    #     response.raise_for_status()
-    #     data = response.json()["data"]
-    #     with open(f"{self.ws}/json/services.json", "w", encoding="utf-8") as f:
-    #         json.dump(data, f, ensure_ascii=False, indent=4)
-
-    # def get_events(self, params: dict | None = None):
-    #     abs_url = self.base_url + "/events"
-    #     response = self.session.get(abs_url, params=params, timeout=self.timeout)
-    #     response.raise_for_status()
-    #     data = response.json()["data"]
-
-    #     return data
-
-# import time
+    def _wait_query_slot(self):
+        with self._query_lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_query_at - now)
+            self._next_query_at = max(now, self._next_query_at) + self._query_interval
+        if delay:
+            time.sleep(delay)

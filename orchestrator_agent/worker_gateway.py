@@ -7,12 +7,15 @@ class WorkerGateway:
         self.ops_agent = ops_agent
         self.route_agent = route_agent
 
-    async def get_ops_snapshot(self):
-        await asyncio.to_thread(self.ops_agent.start)
-        return self.ops_agent
+    def ops_initialize(self) -> bool:
+        success = self.ops_agent.start_initial_acquire()
+        return success
 
-    async def plan_routes(self, ops_snapshot):
-        return await asyncio.to_thread(
-            self.route_agent.start,
-            ops_snapshot
-        )
+    def start_event_polling(self):
+        self.ops_agent.start_event_polling()
+
+    def event_handle_update(self):
+        pass
+
+    def initial_plan_routes(self, ops_snapshot):
+        return self.route_agent.start(ops_snapshot)

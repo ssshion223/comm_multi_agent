@@ -168,3 +168,26 @@ class TopologyManager:
             cluster_adjacency=cluster_adjacency,
             uav2clusters=uav2clusters
         )
+
+    def topo_update(self, event_list: list[dict], services):
+        for event in event_list:
+            event_type = event["type"]
+            if event_type == "service_state_changed":
+                continue
+            link = self.topology.links[event["payload"]["linkId"]]
+            if event_type == "link_state_changed":
+                if event["payload"]["event"] == "param_change":
+                    qos = event["payload"]["params"]
+                    link.link_qos.bandwidth_bps = qos["bandwidthBps"]
+                    link.link_qos.delay_ms = qos["delayMs"]
+                    link.link_qos.jitter_ms = qos["jitterMs"]
+                    link.link_qos.ber = qos["ber"]
+                    link.link_qos.packet_loss_rate = qos["packetLossRate"]
+                if event["payload"]["event"] ==  "link_up":
+                    link.up = True
+                if event["payload"]["event"] == "link_down":
+                    link.up = False
+            if event_type == "node_state_changed":
+                self.topology.nodes[event["payload"]["node_id"]].online = event["payload"]["state"]
+            # if event_type == "service_state_changed":
+            #     if event["payload"]["event"] 
