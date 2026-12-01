@@ -1,21 +1,28 @@
-import asyncio
-from typing import Any
 from ops_agent.body import OpsAgent
 from route_agent.body import RouteAgent
+
+
 class WorkerGateway:
     def __init__(self, ops_agent: OpsAgent, route_agent: RouteAgent):
         self.ops_agent = ops_agent
         self.route_agent = route_agent
 
     def ops_initialize(self) -> bool:
-        success = self.ops_agent.start_initial_acquire()
-        return success
+        return self.ops_agent.start_initial_acquire()
 
     def start_event_polling(self):
         self.ops_agent.start_event_polling()
 
-    def event_handle_update(self):
-        pass
+    def has_pending_events(self) -> bool:
+        return self.ops_agent.has_pending_events()
 
-    def initial_plan_routes(self, ops_snapshot):
-        return self.route_agent.start(ops_snapshot)
+    def ops_update(self) -> dict:
+        self.ops_agent.update()
+        return self.ops_agent.get_data()
+
+    def route_initialize(self):
+        return self.route_agent.start(self.ops_agent)
+
+    def route_update(self, affected_services):
+        # TODO: route only affected services once RouteAgent supports it.
+        pass

@@ -12,9 +12,6 @@ class Supervisor:
         if not state["route_initialized"]:
             return Decision("call_route_initialize")
 
-        if not state["event_trigger"]:
-            return Decision("start_event_poll")
-        
         if state["event_trigger"]:
             return Decision("call_ops_update")
 
