@@ -1,8 +1,8 @@
 """Hierarchical simple-path label traversal with monotone QoS pruning."""
 import math
-from ops_agent.data_class import ClusterGraph, NetworkTopology, QoS
+from .data_class import ClusterGraph, NetworkTopology, QoS
 from .data_class import CandidatePath, CandidateResult, ServiceRequest
-from .ops_input_adapter import OpsInputAdapter
+from .ops_input_adapter import RoutingInputAdapter
 
 
 class PathFinder:
@@ -22,7 +22,7 @@ class PathFinder:
         if any(not math.isfinite(w) or w < 0 for w in self.weights.values()):
             raise ValueError("Weights must be finite and nonnegative")
         for link in topology.links.values():
-            OpsInputAdapter.normalize_link_qos(link.link_qos)
+            RoutingInputAdapter.normalize_link_qos(link.link_qos)
         # These graphs are immutable for this private routing snapshot.
         self._local_cache = {}
         self._backbone_cache = None

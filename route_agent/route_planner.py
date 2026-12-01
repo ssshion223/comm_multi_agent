@@ -2,44 +2,22 @@
 
 Link bandwidth is the residual capacity available before this planning batch.
 """
-from uuid import uuid4
 from itertools import combinations
 from math import fsum, prod
 
-from requests import HTTPError
-
-from http_utility.sim_client import SimClient
-from ops_agent.data_class import NetworkTopology
+from .data_class import NetworkTopology, QoS
 from .path_finder import PathFinder
 from .data_class import CandidatePath, CandidateResult, PlanningResult, ServiceRequest
-from .ops_input_adapter import OpsInputAdapter
+from .ops_input_adapter import RoutingInputAdapter
 
 
 class RoutePlanner:
-    """Validate candidates, select routes adaptively and submit the decisions."""
+    """Validate candidates and select routes without network I/O."""
 
     def __init__(self, topology: NetworkTopology):
-        self.receipts: dict[str, dict] = {}
-        self.request_ids: dict[str, str] = {}
-        self.result: PlanningResult | None = None
         self.topology = topology
         for link in topology.links.values():
-            OpsInputAdapter.normalize_link_qos(link.link_qos)
-
-    def run(self, candidates: list[CandidateResult], client: SimClient) -> PlanningResult:
-        """Finish the entire planning batch, then submit all accepted routes.
-
-        On failure, result and successful receipts remain available for inspection.
-        Earlier accepted simulator submissions are not rolled back.
-        """
-        self.result = None
-        self.receipts = {}
-        self.request_ids = {}
-        self.result = self.plan(candidates)
-        services = {candidate.service.service_id: candidate.service for candidate in candidates}
-        for sid, path in self.result.accepted.items():
-            self.receipts[sid] = self.submit(client, services[sid], path)
-        return self.result
+            RoutingInputAdapter.normalize_link_qos(link.link_qos)
 
     def plan(self, candidates: list[CandidateResult]) -> PlanningResult:
         ids = [c.service.service_id for c in candidates]
@@ -246,7 +224,6 @@ class RoutePlanner:
                 or len(path.node_ids) != len(path.link_ids) + 1
                 or len(set(path.node_ids)) != len(path.node_ids)):
             raise ValueError("Invalid candidate path")
-        from ops_agent.data_class import QoS
         q = QoS(0, 0, float("inf"), 0, 0)
         for node in path.node_ids:
             if node not in self.topology.nodes or not self.topology.nodes[node].online:
@@ -258,34 +235,3 @@ class RoutePlanner:
             q = PathFinder._extend(q, link.link_qos)
         if not PathFinder._feasible(q, s.qos):
             raise ValueError("Candidate violates QoS")
-
-    def submit(self, client: SimClient, service: ServiceRequest,
-               path: CandidatePath, request_id: str | None = None) -> dict:
-        """Push one ordered link path; return the receipt or raise on rejection.
-
-        Retain request_id when explicitly retrying the same submission.
-        This function does not change any local input files.
-        """
-        if (not path.node_ids or path.node_ids[0] != service.src_node_id
-                or path.node_ids[-1] != service.dst_node_id
-                or len(path.link_ids) + 1 != len(path.node_ids)):
-            raise ValueError("Path endpoints or segment count do not match service")
-        request_id = request_id or f"route-{uuid4().hex}"
-        self.request_ids[service.service_id] = request_id
-        try:
-            response = client.post_json(
-                f"/services/{service.service_id}/path",
-                {
-                    "requestId": request_id,
-                    "srcNodeId": service.src_node_id,
-                    "dstNodeId": service.dst_node_id,
-                    "segments": [{"type": "link", "id": lid} for lid in path.link_ids],
-                },
-            )
-        except HTTPError as error:
-            detail = error.response.text if error.response is not None else str(error)
-            raise RuntimeError(f"Path submission failed for {service.service_id}: {detail}") from error
-        if (response.get("code") != 0
-                or response.get("data", {}).get("result") != "accepted"):
-            raise RuntimeError(f"Path submission failed for {service.service_id}: {response}")
-        return response

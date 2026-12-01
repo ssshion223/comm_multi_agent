@@ -1,7 +1,70 @@
-"""Routing contracts supplementing ops_agent.data_class without modifying it."""
+"""Standalone routing data contracts."""
 from dataclasses import dataclass, field
 import math
-from ops_agent.data_class import QoS, ServiceResult
+from typing import Mapping, Protocol, TypedDict
+
+@dataclass
+class QoS:
+    delay_ms: float
+    jitter_ms: float
+    bandwidth_bps: float
+    ber: float
+    packet_loss_rate: float
+
+@dataclass
+class Node:
+    node_id: str
+    kind: str
+    online: bool
+
+@dataclass
+class Link:
+    link_id: str
+    link_type: str
+    src_node_id: str
+    dst_node_id: str
+    up: bool
+    link_qos: QoS
+
+@dataclass
+class NetworkTopology:
+    nodes: dict[str, Node]
+    links: dict[str, Link]
+    adjacency: dict[str, dict[str, set[str]]]
+
+@dataclass
+class Cluster:
+    Cluster_id: str
+    gateway_node: str
+    gnd_ids: set[str] | None = None
+    gnd_adjacency: dict[str, dict[str, set[str]]] | None = None
+    uav_adjacency: dict[str, dict[str, set[str]]] | None = None
+
+@dataclass
+class ClusterGraph:
+    clusters: dict[str, Cluster]
+    cluster_adjacency: dict[str, dict[str, set[str]]]
+    uav2clusters: dict[str, set[str]]
+
+class AffectedService(Protocol):
+    service_id: str
+    category: str
+    src_node_id: str
+    dst_node_id: str
+    requirement: QoS
+    priority: int
+
+class RoutingInput(TypedDict):
+    link_res: Mapping[str, float]
+    network_topo: NetworkTopology
+    clusters_graph: ClusterGraph
+    affected_services: Mapping[str, AffectedService]
+
+@dataclass
+class ServiceResult:
+    service_id: str
+    paths: list[str]
+
 
 
 def validate_qos(q: QoS) -> None:
