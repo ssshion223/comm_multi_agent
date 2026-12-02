@@ -10,6 +10,7 @@ class LinkBudgetAnalyzer:
         self.services: dict[str, Service] = {}
         self.affected_services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
+
     def load_services(self): 
         with open(SERVICE_PATH, "r", encoding="utf-8") as f:
             service_data = json.load(f)
@@ -49,9 +50,6 @@ class LinkBudgetAnalyzer:
 
         self.services = services
         return self.services
-
-    def compute_initial_residual_bandwidth(self, topology: NetworkTopology):
-        self.res_bw_update(topology)
 
     def service_update(self, event_list: list[dict], client):
         for event in event_list:
@@ -102,16 +100,53 @@ class LinkBudgetAnalyzer:
                         paths=paths,
                     )
                     self.services[service_id] = service
-                    
-    def res_bw_update(self, topology: NetworkTopology):
-        self.residual_bw = {
-            link_id: (
-                link.link_qos.bandwidth_bps
-                if link.up
-                else 0
+
+    @staticmethod
+    def _service_directed_hops(
+        service: Service,
+        topology: NetworkTopology,
+    ) -> list[str]:
+        """Resolve an ordered service path into directed link usage."""
+        current_node_id = service.src_node_id
+        directed_hops: list[str] = []
+
+        for link_id in service.paths:
+            link = topology.links.get(link_id)
+            if link is None:
+                raise ValueError(
+                    f"Unknown link {link_id} in service {service.service_id}"
+                )
+
+            if current_node_id == link.src_node_id:
+                directed_link_id = f"pos-{link_id}"
+                next_node_id = link.dst_node_id
+            elif current_node_id == link.dst_node_id:
+                directed_link_id = f"neg-{link_id}"
+                next_node_id = link.src_node_id
+            else:
+                raise ValueError(
+                    f"Discontinuous path in service {service.service_id} "
+                    f"at link {link_id}"
+                )
+
+            directed_hops.append(directed_link_id)
+            current_node_id = next_node_id
+
+        if current_node_id != service.dst_node_id:
+            raise ValueError(
+                f"Path endpoint mismatch for service {service.service_id}: "
+                f"expected {service.dst_node_id}, got {current_node_id}"
             )
-            for link_id, link in topology.links.items()
-        }
+
+        return directed_hops
+
+    def res_bw_update(self, topology: NetworkTopology):
+        residual_bw: dict[str, int] = {}
+
+        for link_id, link in topology.links.items():
+            capacity = link.link_qos.bandwidth_bps if link.up else 0
+            residual_bw[f"pos-{link_id}"] = capacity
+            residual_bw[f"neg-{link_id}"] = capacity
 
         for service in self.services.values():
             if not service.status:
@@ -119,42 +154,41 @@ class LinkBudgetAnalyzer:
             if service.category != "background":
                 continue
 
-            for link_id in service.paths:
-                if link_id in self.residual_bw:
-                    self.residual_bw[link_id] -= (
-                        service.requirement.bandwidth_bps
-                    )
+            for edge in self._service_directed_hops(service, topology):
+                residual_bw[edge] -= service.requirement.bandwidth_bps
 
-    def compute_affected_services(
-            self,
-            topology: NetworkTopology,
-            ) -> dict[str, Service]:
-        self.affected_services = {}
+        self.residual_bw = residual_bw
 
-        for service in self.services.values():
-            if service.category != "test":
-                continue
+    # def compute_affected_services(
+    #         self,
+    #         topology: NetworkTopology,
+    #         ) -> dict[str, Service]:
+    #     self.affected_services = {}
 
-            requirement = service.requirement
+    #     for service in self.services.values():
+    #         if service.category != "test":
+    #             continue
 
-            for link_id in service.paths:
-                link = topology.links.get(link_id)
+    #         requirement = service.requirement
 
-                if link is None or not link.up:
-                    self.affected_services[service.service_id] = service
-                    break
+    #         for link_id in service.paths:
+    #             link = topology.links.get(link_id)
 
-                params = link.link_qos
-                if (
-                        params.delay_ms > requirement.delay_ms
-                        or params.jitter_ms > requirement.jitter_ms
-                        or params.bandwidth_bps
-                        < requirement.bandwidth_bps
-                        or params.ber > requirement.ber
-                        or params.packet_loss_rate
-                        > requirement.packet_loss_rate
-                        ):
-                    self.affected_services[service.service_id] = service
-                    break
+    #             if link is None or not link.up:
+    #                 self.affected_services[service.service_id] = service
+    #                 break
 
-        return self.affected_services
+    #             params = link.link_qos
+    #             if (
+    #                     params.delay_ms > requirement.delay_ms
+    #                     or params.jitter_ms > requirement.jitter_ms
+    #                     or params.bandwidth_bps
+    #                     < requirement.bandwidth_bps
+    #                     or params.ber > requirement.ber
+    #                     or params.packet_loss_rate
+    #                     > requirement.packet_loss_rate
+    #                     ):
+    #                 self.affected_services[service.service_id] = service
+    #                 break
+
+    #     return self.affected_services
