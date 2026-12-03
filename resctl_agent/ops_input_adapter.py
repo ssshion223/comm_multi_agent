@@ -36,9 +36,16 @@ class RoutingInputAdapter:
         residual, selected = data['link_res'], data['affected_services']
         if not isinstance(residual, Mapping) or not isinstance(selected, Mapping):
             raise ValueError('link_res and affected_services must be mappings')
-        missing = set(raw.links) - set(residual)
+        required = {f"{direction}-{lid}" for lid in raw.links for direction in ("pos", "neg")}
+        missing = required - set(residual)
         if missing:
             raise ValueError(f'Missing residual bandwidth for links: {sorted(missing)[:10]}')
+        directional_residual = {}
+        for key in required:
+            value = residual[key]
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"Directional residual bandwidth must be finite: {key}")
+            directional_residual[key] = max(0, value)
         nodes = {nid: Node(n.node_id, n.kind, n.online) for nid, n in raw.nodes.items()}
         if any(nid != n.node_id for nid, n in nodes.items()):
             raise ValueError('Node mapping keys must match node_id')
@@ -46,7 +53,7 @@ class RoutingInputAdapter:
         for lid, link in raw.links.items():
             q = link.link_qos
             q = RoutingInputAdapter.normalize_link_qos(QoS(
-                q.delay_ms, q.jitter_ms, residual[lid], q.ber, q.packet_loss_rate))
+                q.delay_ms, q.jitter_ms, q.bandwidth_bps, q.ber, q.packet_loss_rate))
             if lid != link.link_id or {link.src_node_id, link.dst_node_id} - nodes.keys():
                 raise ValueError(f'Invalid link reference: {lid}')
             links[lid] = Link(lid, link.link_type, link.src_node_id, link.dst_node_id, link.up, q)
@@ -56,7 +63,7 @@ class RoutingInputAdapter:
         for lid, link in links.items():
             for a, b in ((link.src_node_id, link.dst_node_id), (link.dst_node_id, link.src_node_id)):
                 adj[a].setdefault(b, set()).add(lid)
-        topology = NetworkTopology(nodes, links, adj)
+        topology = NetworkTopology(nodes, links, adj, directional_residual)
         clusters = ClusterGraph({cid: Cluster(c.Cluster_id, c.gateway_node, set(c.gnd_ids or ()),
                     adjacency(c.gnd_adjacency), adjacency(c.uav_adjacency))
                     for cid, c in graph.clusters.items()}, adjacency(graph.cluster_adjacency),

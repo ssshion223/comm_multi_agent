@@ -59,6 +59,7 @@ class PathFinder:
                 for lid in ids:
                     if self.topology.links[lid].link_type in self.backbone_types:
                         edges.setdefault(src, {}).setdefault(dst, set()).add(lid)
+                        edges.setdefault(dst, {}).setdefault(src, set()).add(lid)
         self._backbone_cache = edges
         return edges
 
@@ -128,7 +129,7 @@ class PathFinder:
                             edge = t.links[lid]
                             if not edge.up or {edge.src_node_id, edge.dst_node_id} != {current, neighbor}:
                                 continue
-                            extended = self._extend(q, edge.link_qos)
+                            extended = self._extend(q, t.directed_qos(lid, current, neighbor))
                             if self._feasible(extended, service.qos):
                                 stack.append((phase, nodes + (neighbor,), links + (lid,), extended))
         paths = sorted(found.values(), key=lambda p: (-p.score, p.resource_cost, p.link_ids))

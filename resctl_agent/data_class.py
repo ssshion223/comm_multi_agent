@@ -1,5 +1,5 @@
 """Standalone routing data contracts."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Mapping, Protocol, TypedDict
 
@@ -31,6 +31,26 @@ class NetworkTopology:
     nodes: dict[str, Node]
     links: dict[str, Link]
     adjacency: dict[str, dict[str, set[str]]]
+    # Empty only for direct local construction: nominal capacity per direction.
+    link_res: dict[str, float] = field(default_factory=dict)
+
+    def directed_key(self, link_id: str, src: str, dst: str) -> str:
+        link = self.links[link_id]
+        if (src, dst) == (link.src_node_id, link.dst_node_id):
+            return f"pos-{link_id}"
+        if (src, dst) == (link.dst_node_id, link.src_node_id):
+            return f"neg-{link_id}"
+        raise ValueError(f"Link {link_id} does not connect {src} to {dst}")
+
+    def directed_qos(self, link_id: str, src: str, dst: str) -> QoS:
+        key = self.directed_key(link_id, src, dst)
+        link = self.links[link_id]
+        capacity = self.link_res[key] if self.link_res else link.link_qos.bandwidth_bps
+        return replace(link.link_qos, bandwidth_bps=max(0, capacity) if link.up else 0)
+
+    def path_resources(self, path: "CandidatePath") -> tuple[str, ...]:
+        return tuple(self.directed_key(lid, src, dst)
+                     for src, dst, lid in zip(path.node_ids, path.node_ids[1:], path.link_ids))
 
 @dataclass
 class Cluster:
@@ -55,6 +75,7 @@ class AffectedService(Protocol):
     priority: int
 
 class RoutingInput(TypedDict):
+    # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.
     link_res: Mapping[str, float]
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
@@ -108,6 +129,7 @@ class CandidateResult:
 class PlanningResult:
     accepted: dict[str, CandidatePath] = field(default_factory=dict)
     rejected: dict[str, str] = field(default_factory=dict)
+    # Directional resource keys, matching RoutingInput.link_res.
     link_load_bps: dict[str, float] = field(default_factory=dict)
     solver_info: dict = field(default_factory=dict)
 
