@@ -106,7 +106,6 @@ class LinkBudgetAnalyzer:
         service: Service,
         topology: NetworkTopology,
     ) -> list[str]:
-        """Resolve an ordered service path into directed link usage."""
         current_node_id = service.src_node_id
         directed_hops: list[str] = []
 
