@@ -1,14 +1,13 @@
 import json
 from pathlib import Path
 
-from .data_class import QoS, Service, NetworkTopology
+from ..data_class import QoS, Service, NetworkTopology
 
-SERVICE_PATH = Path(__file__).resolve().parent.parent / "json" / "services.json"
+SERVICE_PATH = Path(__file__).resolve().parent.parent.parent / "json" / "services.json"
 
 class LinkBudgetAnalyzer:
     def __init__(self):
         self.services: dict[str, Service] = {}
-        self.affected_services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
     def load_services(self): 
@@ -51,7 +50,7 @@ class LinkBudgetAnalyzer:
         self.services = services
         return self.services
 
-    def service_update(self, event_list: list[dict], client):
+    def service_event_update(self, event_list: list[dict], client):
         for event in event_list:
             event_type = event["type"]
             if event_type != "service_state_changed":
@@ -139,7 +138,7 @@ class LinkBudgetAnalyzer:
 
         return directed_hops
 
-    def res_bw_update(self, topology: NetworkTopology):
+    def link_budget_compute(self, topology: NetworkTopology):
         residual_bw: dict[str, int] = {}
 
         for link_id, link in topology.links.items():

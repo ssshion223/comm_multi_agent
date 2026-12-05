@@ -4,11 +4,11 @@ import queue
 from http_utility import SimClient
 from pathlib import Path
 from threading import Thread
-from .data_class import Event, QoS, Service
+# from ..data_class import Event, QoS, Service
 class NetworkSensor:
     def __init__(self):
         self.client = SimClient()
-        self.ws = Path(__file__).resolve().parent.parent
+        self.ws = Path(__file__).resolve().parent.parent.parent
         self._thread: Thread | None = None
         self._cursor = 0
         self.event_queue = queue.Queue()
@@ -39,7 +39,7 @@ class NetworkSensor:
                 json.dump(service_details, f, ensure_ascii=False, indent=4)
             return True
         except Exception:
-            return False
+            raise RuntimeError("initial acquisition failed")
 
     def start_event_poll(self):
         self._thread = Thread(

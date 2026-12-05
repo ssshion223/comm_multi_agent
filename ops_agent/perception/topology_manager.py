@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from .data_class import (
+from ..data_class import (
     Node,
     QoS,
     Link,
@@ -27,8 +27,6 @@ class TopologyManager:
             link_data = json.load(f)
         self.topology = self._build_global_topology(topo_data, link_data)
         self.cluster_graph = self._build_cluster_graph()
-    def update(self):
-        pass
         
     def _build_global_topology(self, topo_data, link_data) -> NetworkTopology:
         nodes: dict[str, Node] = {}
@@ -169,7 +167,7 @@ class TopologyManager:
             uav2clusters=uav2clusters
         )
 
-    def topo_update(self, event_list: list[dict], services):
+    def topo_event_update(self, event_list: list[dict]):
         for event in event_list:
             event_type = event["type"]
             if event_type == "service_state_changed":
