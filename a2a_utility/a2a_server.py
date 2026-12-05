@@ -29,14 +29,15 @@ class AgentServer:
                     host=self.host,
                     port=self.port)
 
-def create_agent_server(agent_executor: AgentExecutor,
-                      agent_card: AgentCard,
-                      host: str,
-                      port: int):
-    return AgentServer(agent_executor=agent_executor,
-                       agent_card=agent_card,
-                       host=host,
-                       port=port)
-
-
-
+def create_agent_server(
+    agent_executor: AgentExecutor,
+    agent_card: AgentCard,
+    host: str,
+    port: int,
+) -> AgentServer:
+    return AgentServer(
+        agent_executor=agent_executor,
+        agent_card=agent_card,
+        host=host,
+        port=port,
+    )

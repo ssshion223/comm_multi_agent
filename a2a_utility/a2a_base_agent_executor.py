@@ -1,8 +1,8 @@
-import json
+from abc import abstractmethod, ABC
+from typing import TypeVar
 
 from a2a.helpers import (
     get_data_parts,
-    get_message_text,
     new_data_part,
     new_task_from_user_message,
     new_text_message
@@ -12,15 +12,14 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
 from a2a.types import TaskState
 
-from agents.base_agent import BaseAgent
 
-def create_agent_executor(agent: BaseAgent):
-    return BaseAgentExecutor(agent)
+ExecutorT = TypeVar("ExecutorT", bound="BaseAgentExecutor")
 
-class BaseAgentExecutor(AgentExecutor):
-    def __init__(self, agent: BaseAgent):
+
+class BaseAgentExecutor(AgentExecutor, ABC):
+    def __init__(self):
         super().__init__()
-        self.agent = agent
+
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         task = new_task_from_user_message(context.message)
         await event_queue.enqueue_event(task)
@@ -31,15 +30,27 @@ class BaseAgentExecutor(AgentExecutor):
             context_id=task.context_id
         )
         data_parts = get_data_parts(context.message.parts)
-        user_input = json.dumps(data_parts[0], ensure_ascii=False)
-        print(user_input)
-        content = await self.agent.run(user_input)
+        request = data_parts[0]
+        result = await self.dispatch(request)
         await updater.add_artifact(
-            parts=[new_data_part({"content": content}, media_type="application/json")]
+            parts=[new_data_part(result, media_type="application/json")]
         )
         await updater.update_status(
             state=TaskState.TASK_STATE_COMPLETED,
             message=new_text_message("Agent completed")
         )
+
+    @abstractmethod
+    async def dispatch(self, request: dict) -> dict:
+        ...
+
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         pass
+
+
+def create_agent_executor(
+    executor_type: type[ExecutorT],
+    *args,
+    **kwargs,
+) -> ExecutorT:
+    return executor_type(*args, **kwargs)
