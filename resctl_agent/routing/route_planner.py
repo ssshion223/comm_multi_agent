@@ -5,29 +5,25 @@ Link bandwidth is the residual capacity available before this planning batch.
 from itertools import combinations
 from math import fsum, prod
 
-from .data_class import NetworkTopology, QoS
-from .path_finder import PathFinder
-from .data_class import CandidatePath, CandidateResult, PlanningResult, ServiceRequest
-from .ops_input_adapter import RoutingInputAdapter
+from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
 
 
 class RoutePlanner:
-    """Validate candidates and select routes without network I/O."""
+    """Select protected routes using directional resources, without topology or I/O."""
 
-    def __init__(self, topology: NetworkTopology):
-        self.topology = topology
-        for link in topology.links.values():
-            RoutingInputAdapter.normalize_link_qos(link.link_qos)
+    def __init__(self, link_res):
+        self.capacity = {rid: max(0, value) for rid, value in link_res.items()}
 
-    def plan(self, candidates: list[CandidateResult]) -> PlanningResult:
-        ids = [c.service.service_id for c in candidates]
-        if len(ids) != len(set(ids)):
-            raise ValueError("Duplicate service_id")
-        for c in candidates:
-            if type(c.service.priority) is not int or c.service.priority < 0:
-                raise ValueError("priority must be a nonnegative integer")
-            for path in c.paths:
-                self._validate(c, path)
+    @staticmethod
+    def plan(state: RoutingState) -> dict:
+        """LangGraph node: no candidate generation or fallback calls."""
+        candidates = state['candidates']
+        planner = RoutePlanner(state['link_res'])
+        result = planner._plan(candidates)
+        return {'planning_result': result, 'all_routes': dict(result.accepted),
+                'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
+
+    def _plan(self, candidates: list[CandidateResult]) -> PlanningResult:
         best, info = self._select_routes(candidates)
         result = PlanningResult(accepted=best, solver_info=info)
         for c in candidates:
@@ -35,22 +31,18 @@ class RoutePlanner:
             if sid not in best:
                 result.rejected[sid] = "no_qos_feasible_path" if not c.paths else "resource_conflict"
             else:
-                for lid in self.topology.path_resources(best[sid]):
-                    result.link_load_bps[lid] = result.link_load_bps.get(lid, 0) + c.service.qos.bandwidth_bps
+                for lid in best[sid].resource_ids:
+                    result.link_load_bps[lid] = result.link_load_bps.get(lid, 0) + c.service.requirement.bandwidth_bps
         return result
 
     def _select_routes(self, candidates):
-        topology = self.topology
         active = {c.service.service_id: c for c in candidates if c.paths}
-        capacity = {topology.directed_key(lid, a, b): topology.directed_qos(lid, a, b).bandwidth_bps
-                    for lid, link in topology.links.items()
-                    for a, b in ((link.src_node_id, link.dst_node_id),
-                                 (link.dst_node_id, link.src_node_id))}
+        capacity = self.capacity
         users = {}
         for sid, c in active.items():
-            for lid in set().union(*(set(topology.path_resources(p)) for p in c.paths)):
+            for lid in set().union(*(set(p.resource_ids) for p in c.paths)):
                 users.setdefault(lid, set()).add(sid)
-        pressure = {lid: sum(active[s].service.qos.bandwidth_bps for s in ids) / capacity[lid]
+        pressure = {lid: sum(active[s].service.requirement.bandwidth_bps for s in ids) / capacity[lid]
                     if capacity[lid] else float('inf') for lid, ids in users.items()}
         contested = {lid for lid, p in pressure.items() if p > 1}
 
@@ -62,8 +54,8 @@ class RoutePlanner:
         def loads_of(chosen):
             loads = {}
             for sid, path in chosen.items():
-                for lid in topology.path_resources(path):
-                    loads[lid] = loads.get(lid, 0) + active[sid].service.qos.bandwidth_bps
+                for lid in path.resource_ids:
+                    loads[lid] = loads.get(lid, 0) + active[sid].service.requirement.bandwidth_bps
             return loads
 
         path_orders = {}
@@ -71,7 +63,7 @@ class RoutePlanner:
             path_orders[sid] = (
                 sorted(c.paths, key=lambda p: (p.resource_cost, -p.score, p.link_ids)),
                 sorted(c.paths, key=lambda p: (
-                    sum(pressure[lid] for lid in topology.path_resources(p) if lid in contested),
+                    sum(pressure[lid] for lid in p.resource_ids if lid in contested),
                     p.resource_cost, -p.score, p.link_ids)),
             )
 
@@ -79,15 +71,15 @@ class RoutePlanner:
             loads = loads_of(chosen)
             c = active[sid]
             for path in path_orders[sid][mode]:
-                if all(loads.get(lid, 0) + c.service.qos.bandwidth_bps <= capacity[lid]
-                       for lid in topology.path_resources(path)):
+                if all(loads.get(lid, 0) + c.service.requirement.bandwidth_bps <= capacity[lid]
+                       for lid in path.resource_ids):
                     trial = {**chosen, sid: path}
                     if objective(trial) > objective(chosen):
                         return trial
             return chosen
 
         def demand(sid):
-            return active[sid].service.qos.bandwidth_bps
+            return active[sid].service.requirement.bandwidth_bps
 
         def density(sid):
             d = demand(sid)
@@ -143,14 +135,14 @@ class RoutePlanner:
                     return
                 sid = order[i]
                 for path in path_orders[sid][0]:
-                    if any(loads.get(lid, 0) + demand(sid) > capacity[lid] for lid in topology.path_resources(path)):
+                    if any(loads.get(lid, 0) + demand(sid) > capacity[lid] for lid in path.resource_ids):
                         continue
                     chosen[sid] = path
-                    for lid in topology.path_resources(path):
+                    for lid in path.resource_ids:
                         loads[lid] = loads.get(lid, 0) + demand(sid)
                     search(i+1, priority + active[sid].service.priority)
                     chosen.pop(sid)
-                    for lid in topology.path_resources(path):
+                    for lid in path.resource_ids:
                         loads[lid] -= demand(sid)
                 search(i+1, priority)
             search(0, 0)
@@ -203,7 +195,7 @@ class RoutePlanner:
         upper = sum(c.service.priority for c in active.values())
         mandatory = {}
         for sid, c in active.items():
-            for lid in set.intersection(*(set(topology.path_resources(p)) for p in c.paths)):
+            for lid in set.intersection(*(set(p.resource_ids) for p in c.paths)):
                 mandatory.setdefault(lid, []).append(sid)
         for lid, ids in mandatory.items():
             if sum(demand(s) for s in ids) > capacity[lid]:
@@ -219,22 +211,3 @@ class RoutePlanner:
             'priority_optimal': objective(best)[0] == upper,
             'secondary_objectives_optimal': False,
         }
-
-    def _validate(self, candidate, path):
-        s = candidate.service
-        if (not path.node_ids or path.node_ids[0] != s.src_node_id
-                or path.node_ids[-1] != s.dst_node_id
-                or len(path.node_ids) != len(path.link_ids) + 1
-                or len(set(path.node_ids)) != len(path.node_ids)):
-            raise ValueError("Invalid candidate path")
-        q = QoS(0, 0, float("inf"), 0, 0)
-        for node in path.node_ids:
-            if node not in self.topology.nodes or not self.topology.nodes[node].online:
-                raise ValueError("Candidate contains unavailable node")
-        for a, b, lid in zip(path.node_ids, path.node_ids[1:], path.link_ids):
-            link = self.topology.links[lid]
-            if not link.up or {a, b} != {link.src_node_id, link.dst_node_id}:
-                raise ValueError("Candidate contains unavailable link")
-            q = PathFinder._extend(q, self.topology.directed_qos(lid, a, b))
-        if not PathFinder._feasible(q, s.qos):
-            raise ValueError("Candidate violates QoS")

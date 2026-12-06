@@ -1,28 +1,22 @@
 """Hierarchical simple-path label traversal with monotone QoS pruning."""
 import math
-from .data_class import ClusterGraph, NetworkTopology, QoS
-from .data_class import CandidatePath, CandidateResult, ServiceRequest
-from .ops_input_adapter import RoutingInputAdapter
+from ..data_class import ClusterGraph, NetworkTopology, QoS
+from ..data_class import CandidatePath, CandidateResult, Service, RoutingState
 
 
 class PathFinder:
     """Generate QoS-feasible paths using the supplied cluster topology."""
 
     def __init__(self, topology: NetworkTopology, clusters: ClusterGraph,
-                 weights: dict[str, float] | None = None,
+                 link_res, weights: dict[str, float] | None = None,
                  backbone_types=frozenset({"fiber", "satcom"})):
         self.topology, self.clusters = topology, clusters
+        self.link_res = dict(link_res)
         self.backbone_types = frozenset(backbone_types)
         names = ("delay_ms", "jitter_ms", "bandwidth_bps", "ber", "packet_loss_rate")
         self.weights = dict.fromkeys(names, 1.0)
         if weights is not None:
-            if set(weights) - set(names):
-                raise ValueError("Unknown QoS weight")
             self.weights.update(weights)
-        if any(not math.isfinite(w) or w < 0 for w in self.weights.values()):
-            raise ValueError("Weights must be finite and nonnegative")
-        for link in topology.links.values():
-            RoutingInputAdapter.normalize_link_qos(link.link_qos)
         # These graphs are immutable for this private routing snapshot.
         self._local_cache = {}
         self._backbone_cache = None
@@ -65,18 +59,18 @@ class PathFinder:
 
     @staticmethod
     def _extend(q, edge):
-        # Jitter is a standard deviation (ms). For uncorrelated per-hop
-        # delay fluctuations, variances add: sigma_path = sqrt(sum(sigma_hop**2)).
+        # Estimate from public link parameters, matching static API admission.
+        # This is not the receiver's packet-based jitter measurement.
         return QoS(q.delay_ms + edge.delay_ms, math.hypot(q.jitter_ms, edge.jitter_ms),
                    min(q.bandwidth_bps, max(0, edge.bandwidth_bps)),
-                   q.ber + (1 - q.ber) * edge.ber,
+                   q.ber + edge.ber,
                    q.packet_loss_rate + (1 - q.packet_loss_rate) * edge.packet_loss_rate)
 
     @staticmethod
     def _feasible(q, target):
-        return (q.delay_ms <= target.delay_ms and q.jitter_ms <= target.jitter_ms
-                and q.bandwidth_bps >= target.bandwidth_bps and q.ber <= target.ber
-                and q.packet_loss_rate <= target.packet_loss_rate)
+        return (q.delay_ms <= target.delay_ms + 1.0 and q.jitter_ms <= target.jitter_ms + 1e-9
+                and q.bandwidth_bps >= target.bandwidth_bps and q.ber <= target.ber + 1e-12
+                and q.packet_loss_rate <= target.packet_loss_rate + 1e-9)
 
     def _score(self, q, target):
         # Normalized headroom; higher is better. Zero bounds contribute zero.
@@ -90,11 +84,16 @@ class PathFinder:
             result += weight * headroom
         return result
 
-    def compute(self, service: ServiceRequest) -> CandidateResult:
+    @staticmethod
+    def compute(state: RoutingState) -> dict:
+        """LangGraph node: generate candidates for every test, regardless of status."""
+        finder = PathFinder(state['network_topo'], state['clusters_graph'], state['link_res'])
+        return {'candidates': [finder._compute_service(state['services'][sid])
+                               for sid in sorted(state['services'])]}
+
+    def _compute_service(self, service: Service) -> CandidateResult:
         t = self.topology
         for node in (service.src_node_id, service.dst_node_id):
-            if node not in t.nodes:
-                raise ValueError(f"Unknown endpoint: {node}")
             if not t.nodes[node].online:
                 return CandidateResult(service, [])
         found = {}
@@ -115,22 +114,24 @@ class PathFinder:
                     phase, nodes, links, q = stack.pop()
                     current = nodes[-1]
                     if phase == len(stages):
-                        found[links] = CandidatePath(nodes, links, q, self._score(q, service.qos),
-                                                     service.qos.bandwidth_bps * len(links))
+                        found[links] = CandidatePath(nodes, links, q, self._score(q, service.requirement),
+                                                     service.requirement.bandwidth_bps * len(links),
+                                                     tuple(t.directed_key(lid, a, b) for a, b, lid
+                                                           in zip(nodes, nodes[1:], links)))
                         continue
                     target, edges = stages[phase]
                     if current == target:
                         stack.append((phase + 1, nodes, links, q))
                         continue
-                    for neighbor, ids in edges.get(current, {}).items():
+                    for neighbor, ids in sorted(edges.get(current, {}).items()):
                         if neighbor in nodes or not t.nodes[neighbor].online:
                             continue
-                        for lid in ids:
+                        for lid in sorted(ids):
                             edge = t.links[lid]
                             if not edge.up or {edge.src_node_id, edge.dst_node_id} != {current, neighbor}:
                                 continue
-                            extended = self._extend(q, t.directed_qos(lid, current, neighbor))
-                            if self._feasible(extended, service.qos):
+                            extended = self._extend(q, t.directed_qos(lid, current, neighbor, self.link_res))
+                            if self._feasible(extended, service.requirement):
                                 stack.append((phase, nodes + (neighbor,), links + (lid,), extended))
         paths = sorted(found.values(), key=lambda p: (-p.score, p.resource_cost, p.link_ids))
         return CandidateResult(service, paths)

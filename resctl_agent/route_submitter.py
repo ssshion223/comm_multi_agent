@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from typing import Protocol
 from uuid import uuid4
 
-from .data_class import CandidatePath, PlanningResult, ServiceRequest
+from .data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
 
 class JsonTransport(Protocol):
@@ -22,17 +22,8 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
 
-    @staticmethod
-    def _validate(service: ServiceRequest, path: CandidatePath):
-        if (not path.node_ids or path.node_ids[0] != service.src_node_id
-                or path.node_ids[-1] != service.dst_node_id
-                or len(path.link_ids) + 1 != len(path.node_ids)
-                or len(set(path.node_ids)) != len(path.node_ids)):
-            raise ValueError('Path endpoints, simplicity or segment count do not match service')
-
-    def submit(self, service: ServiceRequest, path: CandidatePath,
+    def submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
-        self._validate(service, path)
         request_id = request_id or f'route-{uuid4().hex}'
         self.request_ids[service.service_id] = request_id
         response = self.client.post_json(f'/services/{service.service_id}/path', {
@@ -41,28 +32,29 @@ class RouteSubmitter:
             'dstNodeId': service.dst_node_id,
             'segments': [{'type': 'link', 'id': lid} for lid in path.link_ids],
         })
-        if (not isinstance(response, dict) or response.get('code') != 0
-                or not isinstance(response.get('data'), dict)
-                or response['data'].get('result') != 'accepted'):
+        if response['code'] != 0 or response['data']['result'] != 'accepted':
             raise RuntimeError(f'Path submission failed for {service.service_id}: {response}')
         self.receipts[service.service_id] = response
         return response
 
-    def submit_result(self, result: PlanningResult, services: Sequence[ServiceRequest],
-                      request_ids: Mapping[str, str] | None = None) -> dict[str, dict]:
-        """Prevalidate the whole batch, then submit only accepted services in order."""
+    def submit_result(self, result: PlanningResult, services: Sequence[Service],
+                      request_ids: Mapping[str, str] | None = None,
+                      fallback: FallbackPlanningResult | None = None) -> dict[str, dict]:
+        """Submit protected plus fallback routes, outside compute nodes."""
         self.result = None
         self.receipts = {}
         self.request_ids = {}
         by_id = {s.service_id: s for s in services}
         if len(by_id) != len(services):
             raise ValueError('Duplicate service_id')
-        missing = set(result.accepted) - by_id.keys()
-        if missing:
-            raise ValueError(f'Missing service requests: {sorted(missing)}')
-        for sid, path in result.accepted.items():
-            self._validate(by_id[sid], path)
+        routes = dict(result.accepted)
+        if fallback is not None:
+            if routes.keys() & fallback.routes.keys():
+                raise ValueError('Protected and fallback routes overlap')
+            routes = {**routes, **fallback.routes}
+            if set(routes) != set(by_id):
+                raise ValueError('Complete planning result must cover all test services')
         self.result = result
-        for sid, path in result.accepted.items():
+        for sid, path in routes.items():
             self.submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
         return dict(self.receipts)

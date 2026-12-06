@@ -1,31 +1,31 @@
-"""Routing agent lifecycle and component orchestration."""
-from .data_class import PlanningResult, RoutingInput, ServiceRequest
-from .ops_input_adapter import RoutingInputAdapter
-from .path_finder import PathFinder
-from .route_planner import RoutePlanner
+"""Resource control agent entry point."""
+from .data_class import RoutingState
+from .routing import RoutingWorkflow
 
 
-class RouteAgent:
+def build_graph():
+    """Compatibility entry point for callers of the compiled graph."""
+    return RoutingWorkflow().graph
+
+
+class ResctlAgent:
+    """Delegate routing computation to the routing workflow."""
+
     def __init__(self):
-        self.path_finder: PathFinder | None = None
-        self.route_planner: RoutePlanner | None = None
-        self.services: list[ServiceRequest] = []
-        self.result: PlanningResult | None = None
-
-    def start(self, data: RoutingInput) -> PlanningResult:
-        """Compute only affected_services from explicit data; no I/O or submission."""
+        self.routing_workflow = RoutingWorkflow()
         self.result = None
-        self.path_finder = None
-        self.route_planner = None
-        self.services = []
-        topology, clusters, services = RoutingInputAdapter.prepare(data)
-        path_finder = PathFinder(topology, clusters)
-        route_planner = RoutePlanner(topology)
-        self.path_finder = path_finder
-        self.route_planner = route_planner
-        self.services = services
-        self.result = route_planner.plan([path_finder.compute(s) for s in services])
+
+    @property
+    def graph(self):
+        """Expose the compiled graph for existing callers."""
+        return self.routing_workflow.graph
+
+    def start(self, data: RoutingState) -> RoutingState:
+        self.result = None
+        self.result = self.routing_workflow.routing_plan(data)
         return self.result
 
-    plan = start
+    async def start_async(self, data: RoutingState) -> RoutingState:
+        return await self.routing_workflow.routing_plan_async(data)
 
+    plan = start

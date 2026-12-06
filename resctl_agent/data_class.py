@@ -1,7 +1,6 @@
 """Standalone routing data contracts."""
 from dataclasses import dataclass, field, replace
-import math
-from typing import Mapping, Protocol, TypedDict
+from typing import Mapping, TypedDict
 
 @dataclass
 class QoS:
@@ -31,8 +30,6 @@ class NetworkTopology:
     nodes: dict[str, Node]
     links: dict[str, Link]
     adjacency: dict[str, dict[str, set[str]]]
-    # Empty only for direct local construction: nominal capacity per direction.
-    link_res: dict[str, float] = field(default_factory=dict)
 
     def directed_key(self, link_id: str, src: str, dst: str) -> str:
         link = self.links[link_id]
@@ -42,10 +39,11 @@ class NetworkTopology:
             return f"neg-{link_id}"
         raise ValueError(f"Link {link_id} does not connect {src} to {dst}")
 
-    def directed_qos(self, link_id: str, src: str, dst: str) -> QoS:
+    def directed_qos(self, link_id: str, src: str, dst: str,
+                     link_res: Mapping[str, float]) -> QoS:
         key = self.directed_key(link_id, src, dst)
         link = self.links[link_id]
-        capacity = self.link_res[key] if self.link_res else link.link_qos.bandwidth_bps
+        capacity = link_res[key]
         return replace(link.link_qos, bandwidth_bps=max(0, capacity) if link.up else 0)
 
     def path_resources(self, path: "CandidatePath") -> tuple[str, ...]:
@@ -66,48 +64,30 @@ class ClusterGraph:
     cluster_adjacency: dict[str, dict[str, set[str]]]
     uav2clusters: dict[str, set[str]]
 
-class AffectedService(Protocol):
+@dataclass
+class Service:
     service_id: str
     category: str
+    service_type: str
     src_node_id: str
     dst_node_id: str
-    requirement: QoS
     priority: int
+    status: bool
+    requirement: QoS
+    paths: list[str]
 
 class RoutingInput(TypedDict):
     # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.
     link_res: Mapping[str, float]
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
-    affected_services: Mapping[str, AffectedService]
+    services: Mapping[str, Service]
 
 @dataclass
 class ServiceResult:
     service_id: str
     paths: list[str]
 
-
-
-def validate_qos(q: QoS) -> None:
-    if not all(math.isfinite(v) and v >= 0 for v in
-               (q.delay_ms, q.jitter_ms, q.bandwidth_bps, q.ber, q.packet_loss_rate)):
-        raise ValueError("QoS values must be finite and nonnegative")
-    if q.ber > 1 or q.packet_loss_rate > 1:
-        raise ValueError("Probability must be in [0, 1]")
-
-
-@dataclass(frozen=True)
-class ServiceRequest:
-    service_id: str
-    src_node_id: str
-    dst_node_id: str
-    qos: QoS
-    priority: int = 0
-
-    def __post_init__(self):
-        validate_qos(self.qos)
-        if type(self.priority) is not int or self.priority < 0:
-            raise ValueError("priority must be a nonnegative integer")
 
 
 @dataclass(frozen=True)
@@ -117,11 +97,12 @@ class CandidatePath:
     qos: QoS
     score: float
     resource_cost: float  # requested bandwidth * hops, in bit/s-link
+    resource_ids: tuple[str, ...]
 
 
 @dataclass
 class CandidateResult:
-    service: ServiceRequest
+    service: Service
     paths: list[CandidatePath]
 
 
@@ -132,7 +113,40 @@ class PlanningResult:
     # Directional resource keys, matching RoutingInput.link_res.
     link_load_bps: dict[str, float] = field(default_factory=dict)
     solver_info: dict = field(default_factory=dict)
-
-    def to_service_results(self) -> list[ServiceResult]:
+    def to_service_results(self, fallback: 'FallbackPlanningResult | None' = None) -> list[ServiceResult]:
+        routes = dict(self.accepted)
+        if fallback is not None:
+            if routes.keys() & fallback.routes.keys():
+                raise ValueError('Protected and fallback routes overlap')
+            routes.update(fallback.routes)
         return [ServiceResult(service_id=sid, paths=list(path.link_ids))
-                for sid, path in self.accepted.items()]
+                for sid, path in routes.items()]
+
+
+@dataclass
+class ResourceConflict:
+    resource_id: str
+    residual_bps: float
+    protected_load_bps: float
+    fallback_load_bps: float
+    overload_bps: float
+    protected_service_ids: tuple[str, ...]
+    fallback_service_ids: tuple[str, ...]
+
+
+@dataclass
+class FallbackPlanningResult:
+    routes: dict[str, CandidatePath] = field(default_factory=dict)
+    link_load_bps: dict[str, float] = field(default_factory=dict)
+    conflicts: list[ResourceConflict] = field(default_factory=list)
+    protection_feasible: bool = True
+    solver_info: dict = field(default_factory=dict)
+
+
+class RoutingState(RoutingInput, total=False):
+    """HTTP boundary supplies typed objects; nodes return replacement field updates."""
+    candidates: list[CandidateResult]
+    planning_result: PlanningResult
+    fallback_result: FallbackPlanningResult
+    all_routes: dict[str, CandidatePath]
+    fallback_options: dict[str, int]
