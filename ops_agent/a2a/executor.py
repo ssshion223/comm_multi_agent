@@ -1,0 +1,16 @@
+from a2a_utility import BaseAgentExecutor
+from ..body import OpsAgent
+class OpsAgentExecutor(BaseAgentExecutor):
+    def __init__(self, ops_agent: OpsAgent):
+        super().__init__()
+        self.ops_agent = ops_agent
+
+    async def dispatch(self, request: dict) -> dict:
+        message_type = request["type"]
+        if message_type == "OPS_INITIALIZE":
+            result = await self.ops_agent.perception_initial_acquire()
+        if message_type == "OPS_SYNC_NET_STATE":
+            result = await self.ops_agent.perception_sync_net_state()
+        return {
+            "payload": result
+        }
