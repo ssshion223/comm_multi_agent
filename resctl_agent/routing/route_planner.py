@@ -14,12 +14,10 @@ class RoutePlanner:
     def __init__(self, link_res):
         self.capacity = {rid: max(0, value) for rid, value in link_res.items()}
 
-    @staticmethod
-    def plan(state: RoutingState) -> dict:
+    def plan(self, state: RoutingState) -> dict:
         """LangGraph node: no candidate generation or fallback calls."""
         candidates = state['candidates']
-        planner = RoutePlanner(state['link_res'])
-        result = planner._plan(candidates)
+        result = self._plan(candidates)
         return {'planning_result': result, 'all_routes': dict(result.accepted),
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
 

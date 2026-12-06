@@ -57,8 +57,7 @@ class PathFinder:
         self._backbone_cache = edges
         return edges
 
-    @staticmethod
-    def _extend(q, edge):
+    def _extend(self, q, edge):
         # Estimate from public link parameters, matching static API admission.
         # This is not the receiver's packet-based jitter measurement.
         return QoS(q.delay_ms + edge.delay_ms, math.hypot(q.jitter_ms, edge.jitter_ms),
@@ -66,8 +65,7 @@ class PathFinder:
                    q.ber + edge.ber,
                    q.packet_loss_rate + (1 - q.packet_loss_rate) * edge.packet_loss_rate)
 
-    @staticmethod
-    def _feasible(q, target):
+    def _feasible(self, q, target):
         return (q.delay_ms <= target.delay_ms + 1.0 and q.jitter_ms <= target.jitter_ms + 1e-9
                 and q.bandwidth_bps >= target.bandwidth_bps and q.ber <= target.ber + 1e-12
                 and q.packet_loss_rate <= target.packet_loss_rate + 1e-9)
@@ -84,11 +82,9 @@ class PathFinder:
             result += weight * headroom
         return result
 
-    @staticmethod
-    def compute(state: RoutingState) -> dict:
+    def compute(self, state: RoutingState) -> dict:
         """LangGraph node: generate candidates for every test, regardless of status."""
-        finder = PathFinder(state['network_topo'], state['clusters_graph'], state['link_res'])
-        return {'candidates': [finder._compute_service(state['services'][sid])
+        return {'candidates': [self._compute_service(state['services'][sid])
                                for sid in sorted(state['services'])]}
 
     def _compute_service(self, service: Service) -> CandidateResult:

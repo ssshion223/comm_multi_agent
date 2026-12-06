@@ -1,6 +1,6 @@
 """LangGraph orchestration for protected and fallback routing."""
 from ..data_class import RoutingState
-from .fallback_planner import plan_fallback_routes
+from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
 from .state import RoutingGraphState
@@ -13,16 +13,17 @@ class RoutingWorkflow:
         self.graph = self._build_graph()
 
     def _compute_candidates(self, state: RoutingGraphState) -> dict:
-        return PathFinder.compute(state)
+        return PathFinder(
+            state["network_topo"], state["clusters_graph"], state["link_res"]
+        ).compute(state)
 
     def _plan_routes(self, state: RoutingGraphState) -> dict:
-        return RoutePlanner.plan(state)
+        return RoutePlanner(state["link_res"]).plan(state)
 
     def _plan_fallback_routes(self, state: RoutingGraphState) -> dict:
-        return plan_fallback_routes(state)
+        return FallbackPlanner().plan(state)
 
-    @staticmethod
-    def _route_after_planning(state: RoutingGraphState) -> str:
+    def _route_after_planning(self, state: RoutingGraphState) -> str:
         if state["planning_result"].rejected:
             return "fallback"
         return "done"
@@ -45,8 +46,7 @@ class RoutingWorkflow:
         builder.add_edge("PLAN_FALLBACK_ROUTES", END)
         return builder.compile()
 
-    @staticmethod
-    def _initial_state(data: RoutingState) -> RoutingGraphState:
+    def _initial_state(self, data: RoutingState) -> RoutingGraphState:
         state = RoutingGraphState(
             network_topo=data["network_topo"],
             clusters_graph=data["clusters_graph"],
