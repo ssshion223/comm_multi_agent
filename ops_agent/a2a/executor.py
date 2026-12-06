@@ -12,9 +12,17 @@ class OpsAgentExecutor(BaseAgentExecutor):
             result = await self.ops_agent.perception_initial_acquire()
         if message_type == "OPS_SYNC_NET_STATE":
             result = await self.ops_agent.perception_sync_net_state()
-        return {
-            "payload": result
-        }
-
+        if result.get("error"):
+            return {
+                "status": "failed",
+                "payload": None,
+                "error": result["error"]
+            }
+        else:
+            return {
+                "status": "success",
+                "payload": {"snapshot": result["snapshot"]},
+                "error": None
+            }
 def create_ops_agent_executor(ops_agent: OpsAgent):
     return OpsAgentExecutor(ops_agent=ops_agent)

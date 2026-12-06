@@ -20,7 +20,7 @@ class PerceptionWorkflow:
             self.network_sensor.start_event_poll()
             return {"initial_acquired": True, "error": None}
         except Exception:
-            return {"initial_acquired": False, "error": "initial acquisition failed"}
+            raise RuntimeError("initial perception failed")
         
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
@@ -29,20 +29,20 @@ class PerceptionWorkflow:
             self.link_budget_analyzer.service_event_update(events, self.network_sensor.client)
             return {"sync_net_state": True, "error": None}
         except Exception:
-            return {"sync_net_state": False, "error": "sync net state failed"}
+            raise RuntimeError("sync net state failed")
 
     def _link_resource_assessment(self, state: PerceptionGraphState):
         try:
             self.link_budget_analyzer.link_budget_compute(self.topology_manager.topology)
             return {"link_assessment": True, "error": None}
         except Exception:
-            return {"link_assessment": False, "error": "link assessment failed"}
+            raise RuntimeError("link assessment failed")
 
     def _build_snapshot(self, state: PerceptionGraphState):
         try:
             return {"build_snapshot": True}
         except Exception:
-            return {"error": "build snapshot failed"}
+            raise RuntimeError("build snapshot failed")
 
     def _build_graph(self):
         builder = StateGraph(PerceptionGraphState)
@@ -71,13 +71,24 @@ class PerceptionWorkflow:
         return "route_initial"
 
     async def perception_initialize(self):
-        return await self.graph.ainvoke({
-            "initial_acquired": False,
-            "error": None
-        })
-
+        try:
+            return await self.graph.ainvoke({
+                "initial_acquired": False,
+                "error": None
+            })
+        except Exception as error:
+            return {
+                "snapshot": None,
+                "error": f"initial perception failed: {error}"
+            }
     async def perception_sync_net_state(self):
-        return await self.graph.ainvoke({
-            "initial_acquired": True,
-            "error": None
-        })
+        try:
+            return await self.graph.ainvoke({
+                "initial_acquired": True,
+                "error": None
+            })
+        except Exception as error:
+            return {
+                "snapshot": None,
+                "error": f"sync net state failed: {error}"
+            }
