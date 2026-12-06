@@ -6,6 +6,7 @@ class OpsAgentExecutor(BaseAgentExecutor):
         self.ops_agent = ops_agent
 
     async def dispatch(self, request: dict) -> dict:
+        result = None
         message_type = request["type"]
         if message_type == "OPS_INITIALIZE":
             result = await self.ops_agent.perception_initial_acquire()
@@ -14,3 +15,6 @@ class OpsAgentExecutor(BaseAgentExecutor):
         return {
             "payload": result
         }
+
+def create_ops_agent_executor(ops_agent: OpsAgent):
+    return OpsAgentExecutor(ops_agent=ops_agent)

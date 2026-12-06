@@ -54,8 +54,8 @@ class PerceptionWorkflow:
             START,
             self._route_entry,
             {
-                "ops_initialize": "INITIAL_PERCEPTION",
-                "ops_net_sync": "SYNC_NET_STATE"
+                "route_initial": "INITIAL_PERCEPTION",
+                "route_sync": "SYNC_NET_STATE"
             }
         )
         builder.add_edge("INITIAL_PERCEPTION", "LINK_RESOURCE_ASSESSMENT")
@@ -67,17 +67,17 @@ class PerceptionWorkflow:
     @staticmethod
     def _route_entry(state: PerceptionGraphState):
         if state.get("initial_acquired", False):
-            return "ops_net_sync"
-        return "ops_initialize"
+            return "route_sync"
+        return "route_initial"
 
-    async def perception_initalize(self):
+    async def perception_initialize(self):
         return await self.graph.ainvoke({
-            "initialize_acquired": False,
+            "initial_acquired": False,
             "error": None
         })
 
     async def perception_sync_net_state(self):
         return await self.graph.ainvoke({
-            "initialize_acquired": True,
+            "initial_acquired": True,
             "error": None
         })

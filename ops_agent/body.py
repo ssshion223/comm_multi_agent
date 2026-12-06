@@ -1,4 +1,4 @@
-from perception import PerceptionWorkflow
+from .perception import PerceptionWorkflow
 
 class OpsAgent:
     def __init__(self):
@@ -8,10 +8,7 @@ class OpsAgent:
     # def _has_pending_events(self) -> bool:
     #     return not self.network_sensor.event_queue.empty()
     async def perception_initial_acquire(self):
-        return self.perception_workflow.perception_initalize()
+        return await self.perception_workflow.perception_initialize()
 
     async def perception_sync_net_state(self):
-        return self.perception_workflow.perception_sync_net_state()
-
-    def close(self):
-        self.network_sensor.close()
+        return await self.perception_workflow.perception_sync_net_state()

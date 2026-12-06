@@ -48,9 +48,9 @@ class BaseAgentExecutor(AgentExecutor, ABC):
         pass
 
 
-def create_agent_executor(
-    executor_type: type[ExecutorT],
-    *args,
-    **kwargs,
-) -> ExecutorT:
-    return executor_type(*args, **kwargs)
+# def create_agent_executor(
+#     executor_type: type[ExecutorT],
+#     *args,
+#     **kwargs,
+# ) -> ExecutorT:
+#     return executor_type(*args, **kwargs)
