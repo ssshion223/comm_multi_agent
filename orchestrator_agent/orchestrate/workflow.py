@@ -3,13 +3,20 @@ from langgraph.graph import START, END, StateGraph
 from .supervisor import Supervisor
 
 class OrchestrateWorkflow:
-    def __init__(self):
+    def __init__(self, ops_client, resctl_client):
         self.supervisor = Supervisor()
         self.graph = self._build_graph()
-
+        self.ops_client = ops_client
+        self.resctl_client = resctl_client
+        
     def _supervisor(self, state: OrchestrateGraphState):
         try:
-            pass
+            decision = self.supervisor.decide(state)
+            return {
+                "next_action": decision.next_action,
+                "ops_message_type": decision.ops_message_type,
+                "resctl_message_type": decision.resctl_message_type,
+            }
         except Exception:
             raise RuntimeError("suerpvisor failed")
     def _invoke_ops_agent(self, state: OrchestrateGraphState):
@@ -51,4 +58,30 @@ class OrchestrateWorkflow:
         )
         return builder.compile()
 
-        
+    async def network_initialize(self):
+        try:
+            await self.graph.ainvoke({
+                "ops_initialized": False,
+                "ops_snapshot": None,
+                "route_result": None,
+                "report_job_submitted": False,
+                "error": None,
+                "ops_message_type": None,
+                "resctl_message_type": None
+            })
+        except Exception as error:
+            return {"error": error}
+
+    async def event_update(self):
+        try:
+            await self.graph.ainvoke({
+                "ops_initialized": True,
+                "ops_snapshot": None,
+                "route_result": None,
+                "report_job_submitted": False,
+                "error": None,
+                "ops_message_type": None,
+                "resctl_message_type": None
+            })
+        except Exception as error:
+            return {"error": error}
