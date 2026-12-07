@@ -1,0 +1,28 @@
+from typing import TypedDict, Literal
+from dataclasses import dataclass
+
+
+class OrchestrateGraphState(TypedDict):
+    next_action: Literal[
+        "invoke_ops",
+        "invoke_resctl",
+        "recovery",
+        "end"
+    ]
+    ops_message_type: Literal[
+        "OPS_INITIALIZE",
+        "OPS_SYNC_NET_STATE",
+        "OPS_REPORT_CONTEXT"
+    ] | None
+    resctl_message_type: Literal["PLAN_PATH"] | None
+    ops_initialized: bool
+    ops_snapshot: dict | None
+    route_result: dict | None
+    report_job_submitted: bool
+    error: str | None
+
+@dataclass
+class Decision:
+    next_action: str
+    ops_message_type: str | None = None
+    resctl_message_type: str | None = None
