@@ -46,7 +46,12 @@ class ServiceTests(unittest.TestCase):
             port = sock.getsockname()[1]
         cls.url = f'http://127.0.0.1:{port}/'
         cls.process = subprocess.Popen(
-            [sys.executable, '-m', 'resctl_agent.service.server', '--port', str(port)],
+            [sys.executable, '-c',
+             'from http_utility.sim_client import SimClient; '
+             'SimClient.post_json = lambda self, path, body: '
+             '{"code": 0, "data": {"result": "accepted"}}; '
+             'from resctl_agent.service.server import main; main()',
+             '--port', str(port)],
             cwd=Path(__file__).resolve().parents[2],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cls.addClassCleanup(cls.stop_server)
@@ -96,6 +101,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(result['all_routes']['s']['resource_ids'], ['pos-L'])
         self.assertEqual(set(result['planning_result']['accepted']), {'s'})
         self.assertFalse(result['fallback_result']['routes'])
+        self.assertEqual(set(result['submission_receipts']), {'s'})
 
     def test_concurrent_requests_are_isolated(self):
         normal = payload()

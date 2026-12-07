@@ -5,7 +5,7 @@ from time import perf_counter
 
 from ..data_class import (FallbackPlanningResult,
                          ResourceConflict, RoutingState)
-from .fallback_search import _StaticSearch
+from .fallback_finder import FallbackFinder
 
 
 class FallbackPlanner:
@@ -80,7 +80,7 @@ class FallbackPlanner:
         for sid in pending:
             seeds = normal.get(sid, ())
             started = perf_counter()
-            search = searches[sid] = _StaticSearch(topology, services[sid], seeds,
+            search = searches[sid] = FallbackFinder(topology, services[sid], seeds,
                 clusters=state['clusters_graph'], residual=residual,
                 protected_load=protected_load, extra_load=loads_of(provisional))
             timings['static_search'] += (perf_counter() - started) * 1000
@@ -223,6 +223,6 @@ class FallbackPlanner:
         return {'fallback_result': result, 'all_routes': {**protected, **best}}
 
 
-def plan_fallback_routes(state: RoutingState) -> dict:
-    """Compatibility entry point; workflow nodes use FallbackPlanner directly."""
+def fallback_planner(state: RoutingState) -> dict:
+    """Functional entry point for FallbackPlanner."""
     return FallbackPlanner().plan(state)

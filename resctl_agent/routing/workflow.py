@@ -4,24 +4,29 @@ from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
 from .state import RoutingGraphState
+from .route_submitter import JsonTransport, RouteSubmitter
 
 
 class RoutingWorkflow:
     """Compile one graph and execute independent routing requests."""
 
-    def __init__(self):
+    def __init__(self, client: JsonTransport | None = None):
+        self.client = client
         self.graph = self._build_graph()
 
-    def _compute_candidates(self, state: RoutingGraphState) -> dict:
+    def path_finder(self, state: RoutingGraphState) -> dict:
         return PathFinder(
             state["network_topo"], state["clusters_graph"], state["link_res"]
         ).compute(state)
 
-    def _plan_routes(self, state: RoutingGraphState) -> dict:
+    def route_planner(self, state: RoutingGraphState) -> dict:
         return RoutePlanner(state["link_res"]).plan(state)
 
-    def _plan_fallback_routes(self, state: RoutingGraphState) -> dict:
+    def fallback_planner(self, state: RoutingGraphState) -> dict:
         return FallbackPlanner().plan(state)
+
+    def route_submitter(self, state: RoutingGraphState) -> dict:
+        return RouteSubmitter.run(state, self.client)
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
         if state["planning_result"].rejected:
@@ -33,17 +38,19 @@ class RoutingWorkflow:
         from langgraph.graph import START, END, StateGraph
 
         builder = StateGraph(RoutingGraphState)
-        builder.add_node("COMPUTE_CANDIDATES", self._compute_candidates)
-        builder.add_node("PLAN_ROUTES", self._plan_routes)
-        builder.add_node("PLAN_FALLBACK_ROUTES", self._plan_fallback_routes)
-        builder.add_edge(START, "COMPUTE_CANDIDATES")
-        builder.add_edge("COMPUTE_CANDIDATES", "PLAN_ROUTES")
+        builder.add_node("path_finder", self.path_finder)
+        builder.add_node("route_planner", self.route_planner)
+        builder.add_node("fallback_planner", self.fallback_planner)
+        builder.add_node("route_submitter", self.route_submitter)
+        builder.add_edge(START, "path_finder")
+        builder.add_edge("path_finder", "route_planner")
         builder.add_conditional_edges(
-            "PLAN_ROUTES",
+            "route_planner",
             self._route_after_planning,
-            {"fallback": "PLAN_FALLBACK_ROUTES", "done": END},
+            {"fallback": "fallback_planner", "done": "route_submitter"},
         )
-        builder.add_edge("PLAN_FALLBACK_ROUTES", END)
+        builder.add_edge("fallback_planner", "route_submitter")
+        builder.add_edge("route_submitter", END)
         return builder.compile()
 
     def _initial_state(self, data: RoutingState) -> RoutingGraphState:
