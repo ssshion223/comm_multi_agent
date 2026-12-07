@@ -79,10 +79,10 @@ def to_jsonable(value):
 class ResctlExecutor(AgentExecutor):
     """One graph per service, fresh state per request, bounded active computations."""
 
-    def __init__(self, max_concurrency: int = 1):
+    def __init__(self, max_concurrency: int = 1, client=None):
         if max_concurrency < 1:
             raise ValueError('max_concurrency must be positive')
-        self.routing_workflow = RoutingWorkflow()
+        self.routing_workflow = RoutingWorkflow(client=client)
         self.graph = self.routing_workflow.graph
         self._slots = asyncio.Semaphore(max_concurrency)
 
@@ -113,7 +113,8 @@ class ResctlExecutor(AgentExecutor):
     def _plan(self, payload):
         output = self.routing_workflow.routing_plan(decode_input(payload))
         return to_jsonable({key: output[key] for key in
-                           ('planning_result', 'fallback_result', 'all_routes')})
+                           ('planning_result', 'fallback_result', 'all_routes',
+                            'submission_receipts', 'submission_request_ids')})
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue):
         raise TaskNotCancelableError('Routing computation does not support cancellation')

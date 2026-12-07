@@ -13,7 +13,7 @@ def create_server(port: int = 9003, max_concurrency: int = 1):
     executor = ResctlExecutor(max_concurrency=max_concurrency)
     card = create_agent_card(
         name='resctl_agent',
-        description='Directional-capacity routing and fallback conflict planning; no route submission.',
+        description='Directional-capacity routing and fallback conflict planning; automatic route submission.',
         url=f'http://{host}:{port}/',
         skills=[AgentSkill(
             id='route_planning', name='Resource-control route planning',

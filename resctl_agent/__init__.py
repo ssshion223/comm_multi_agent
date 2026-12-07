@@ -7,11 +7,12 @@ from .data_class import (Service, CandidatePath, CandidateResult, PlanningResult
                          RoutingInput, RoutingState, ServiceResult)
 from .routing.path_finder import PathFinder
 from .routing.route_planner import RoutePlanner
-from .routing.fallback_planner import FallbackPlanner, plan_fallback_routes
-from .route_submitter import RouteSubmitter, JsonTransport
+from .routing.fallback_planner import FallbackPlanner, fallback_planner
+from .routing.fallback_finder import FallbackFinder
+from .routing.route_submitter import RouteSubmitter, JsonTransport
 
 __all__ = ['ResctlAgent', 'build_graph', 'RoutingGraphState', 'RoutingWorkflow', 'Service', 'CandidatePath', 'CandidateResult',
            'PlanningResult', 'FallbackPlanningResult', 'ResourceConflict', 'PathFinder',
-           'RoutePlanner', 'FallbackPlanner', 'plan_fallback_routes', 'QoS', 'Node', 'Link', 'NetworkTopology',
+           'RoutePlanner', 'FallbackFinder', 'FallbackPlanner', 'fallback_planner', 'QoS', 'Node', 'Link', 'NetworkTopology',
            'Cluster', 'ClusterGraph', 'RoutingInput', 'RoutingState', 'ServiceResult',
            'RouteSubmitter', 'JsonTransport']

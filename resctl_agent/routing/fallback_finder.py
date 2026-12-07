@@ -14,7 +14,7 @@ def _loss_cost(loss):
     return -log1p(-loss) if loss < 1 else inf
 
 
-class _StaticSearch:
+class FallbackFinder:
     def __init__(self, topology, service, seeds=(), *, clusters=None,
                  residual=None, protected_load=None, extra_load=None):
         self.topology, self.service = topology, service

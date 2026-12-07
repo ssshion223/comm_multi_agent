@@ -150,3 +150,6 @@ class RoutingState(RoutingInput, total=False):
     fallback_result: FallbackPlanningResult
     all_routes: dict[str, CandidatePath]
     fallback_options: dict[str, int]
+
+    submission_receipts: dict[str, dict]
+    submission_request_ids: dict[str, str]

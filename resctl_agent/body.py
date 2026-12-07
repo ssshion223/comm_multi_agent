@@ -3,16 +3,16 @@ from .data_class import RoutingState
 from .routing import RoutingWorkflow
 
 
-def build_graph():
+def build_graph(client=None):
     """Compatibility entry point for callers of the compiled graph."""
-    return RoutingWorkflow().graph
+    return RoutingWorkflow(client=client).graph
 
 
 class ResctlAgent:
     """Delegate routing computation to the routing workflow."""
 
-    def __init__(self):
-        self.routing_workflow = RoutingWorkflow()
+    def __init__(self, client=None):
+        self.routing_workflow = RoutingWorkflow(client=client)
         self.result = None
 
     @property

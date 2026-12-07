@@ -71,7 +71,7 @@ TaskNotCancelable。请求超时不会终止远端搜索，重复提交可能重
 ## 验证
 
 ```powershell
-python -m unittest resctl_agent.routing.test_workflow resctl_agent.service.test_service -v
+python -m unittest resctl_agent.routing.test_submission resctl_agent.service.test_service -v
 ```
 
 测试启动临时本机服务子进程，通过真实 A2A 客户端验证能力发现、正常分支、
