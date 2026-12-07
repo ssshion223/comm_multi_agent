@@ -5,9 +5,13 @@ class OrchestratorAgentExecutor(BaseAgentExecutor):
         super().__init__()
         self.orchestrator_agent = orchestrator_agent
 
-    def dispatch(self, request):
-        pass
-
+    async def dispatch(self, request):
+        message_type = request["type"]
+        if message_type == "EVENT_AVAILABLE":
+            await self.orchestrator_agent.event_handle()
+            return {
+                "status": "accept"
+            }
 
 def create_orchestrator_agent_executor(orchestrator_agent: OrchestratorAgent):
     return OrchestratorAgentExecutor(orchestrator_agent=orchestrator_agent)

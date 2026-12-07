@@ -1,15 +1,22 @@
 from .state import OrchestrateGraphState
 from langgraph.graph import START, END, StateGraph
 from .supervisor import Supervisor
-
+from .ops_dispatcher import OpsDispatcher
+from .resctl_dispatcher import ResctlDispatcher
+from .recovery_planner import RecoveryPlanner
+from a2a_utility import AgentClient
+from ..data_class import InitializationError
 class OrchestrateWorkflow:
-    def __init__(self, ops_client, resctl_client):
+    def __init__(self, ops_client: AgentClient, resctl_client: AgentClient):
         self.supervisor = Supervisor()
+        self.ops_dispatcher = OpsDispatcher(ops_client=ops_client)
+        self.resctl_dispatcher = ResctlDispatcher(resctl_client=resctl_client)
+        self.recovery_planner = RecoveryPlanner()
         self.graph = self._build_graph()
         self.ops_client = ops_client
         self.resctl_client = resctl_client
-        
-    def _supervisor(self, state: OrchestrateGraphState):
+
+    async def _supervisor(self, state: OrchestrateGraphState):
         try:
             decision = self.supervisor.decide(state)
             return {
@@ -18,20 +25,61 @@ class OrchestrateWorkflow:
                 "resctl_message_type": decision.resctl_message_type,
             }
         except Exception:
-            raise RuntimeError("suerpvisor failed")
-    def _invoke_ops_agent(self, state: OrchestrateGraphState):
+            raise RuntimeError("supervisor failed")
+    async def _invoke_ops_agent(self, state: OrchestrateGraphState):
         try:
-            pass
-        except Exception:
-            raise RuntimeError("invoke ops agent failed")
-    def _invoke_resctl_agent(self, state: OrchestrateGraphState):
+            response = await self.ops_dispatcher.dispatch(state=state)
+            if response.get("status") == "failed":
+                if state["ops_message_type"] == "OPS_INITIALIZE":
+                    raise InitializationError("initialize error")
+                return {
+                    "ops_snapshot": None,
+                    "error": response.get("error", "unknown ops agent error")
+                }
+
+            message_type = state.get("ops_message_type")
+            if message_type == "OPS_INITIALIZE":
+                return {
+                    "ops_initialized": True,
+                    "ops_snapshot": response["payload"]["snapshot"],
+                    "error": None
+                }
+            if message_type == "OPS_SYNC_NET_STATE":
+                return {
+                    "ops_snapshot": response["payload"]["snapshot"],
+                    "error": None
+                }
+            if message_type == "OPS_REPORT_CONTEXT":
+                return {
+                    "report_job_submitted": True,
+                    "error": None
+                }
+        except InitializationError:
+            raise InitializationError("initialize error")
+    async def _invoke_resctl_agent(self, state: OrchestrateGraphState):
         try:    
-            pass
+            response = await self.resctl_dispatcher.dispatch(state=state)
+            if response.get("status") == "success":
+                return {
+                    "route_result": response["payload"]["route_result"],
+                    "error": None
+                }
+            if response.get("status") == "failed":
+                return {
+                    "route_result": None,
+                    "error": response.get("error", "unknown resctl agent error")
+                }
         except Exception:
-            raise RuntimeError("invoke resctl failed")
-    def _recovery_planner(self, state: OrchestrateGraphState):
+            return {"error": "invoke resctl agent failed"}
+    async def _recovery_planner(self, state: OrchestrateGraphState):
         try:
-            pass
+            decision = await self.recovery_planner.decide(state)
+            return {
+                "next_action": decision.next_action,
+                "ops_message_type": decision.ops_message_type,
+                "resctl_message_type": decision.resctl_message_type,
+                "error": None
+            }
         except Exception:
             raise RuntimeError("recovery_planner failed")
 
@@ -44,8 +92,6 @@ class OrchestrateWorkflow:
         builder.add_edge(START, "SUPERVISOR")
         builder.add_edge("INVOKE_OPS_AGENT", "SUPERVISOR")
         builder.add_edge("INVOKE_RESCTL_AGENT", "SUPERVISOR")
-        builder.add_edge("RECOVERY_PLANNER", "SUPERVISOR")
-
         builder.add_conditional_edges(
             "SUPERVISOR",
             lambda state: state["next_action"],
@@ -56,11 +102,20 @@ class OrchestrateWorkflow:
                 "end": END
             }
         )
+        builder.add_conditional_edges(
+            "RECOVERY_PLANNER",
+            lambda state: state["next_action"],
+            {
+                "invoke_ops": "INVOKE_OPS_AGENT",
+                "invoke_resctl": "INVOKE_RESCTL_AGENT",
+                "end": END
+            }
+        )
         return builder.compile()
 
     async def network_initialize(self):
         try:
-            await self.graph.ainvoke({
+            return await self.graph.ainvoke({
                 "ops_initialized": False,
                 "ops_snapshot": None,
                 "route_result": None,
@@ -69,12 +124,12 @@ class OrchestrateWorkflow:
                 "ops_message_type": None,
                 "resctl_message_type": None
             })
-        except Exception as error:
-            return {"error": error}
+        except InitializationError:
+            raise InitializationError("initialize error")
 
     async def event_update(self):
         try:
-            await self.graph.ainvoke({
+            return await self.graph.ainvoke({
                 "ops_initialized": True,
                 "ops_snapshot": None,
                 "route_result": None,
@@ -84,4 +139,4 @@ class OrchestrateWorkflow:
                 "resctl_message_type": None
             })
         except Exception as error:
-            return {"error": error}
+            raise RuntimeError(error)

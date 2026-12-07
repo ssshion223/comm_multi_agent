@@ -1,5 +1,7 @@
 from .orchestrate import OrchestrateWorkflow
-from ..a2a_utility import create_agent_client
+from a2a_utility import create_agent_client
+from .data_class import InitializationError
+import asyncio
 class OrchestratorAgent:
     def __init__(self, ops_url: str, resctl_url: str):
         self.ops_client = create_agent_client(ops_url)
@@ -8,8 +10,20 @@ class OrchestratorAgent:
             ops_client=self.ops_client, resctl_client=self.resctl_client
         )
 
-    async def netwokr_initialize(self):
-        pass
+    async def client_connect(self):
+        await self.ops_client.connect()
+        await self.resctl_client.connect()
+
+    async def network_initialize(self):
+        while True:
+            try:
+                return (
+                    await self.orchestrate_workflow
+                    .network_initialize()
+                )
+            except InitializationError as error:
+                print(f"initialization failed: {error}")
+                await asyncio.sleep(1)
 
     async def event_handle(self):
-        pass
+        await self.orchestrate_workflow.event_update()

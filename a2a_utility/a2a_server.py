@@ -29,6 +29,15 @@ class AgentServer:
                     host=self.host,
                     port=self.port)
 
+    async def run_async(self):
+        config = uvicorn.Config(
+            app=self.app,
+            host=self.host,
+            port=self.port,
+        )
+        await uvicorn.Server(config).serve()
+
+
 def create_agent_server(
     agent_executor: AgentExecutor,
     agent_card: AgentCard,

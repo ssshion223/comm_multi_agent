@@ -3,7 +3,7 @@ from .topology_manager import TopologyManager
 from .link_budget_analyzer import LinkBudgetAnalyzer
 from .state import PerceptionGraphState
 from langgraph.graph import START, END, StateGraph
-
+from ..data_class import OpsSnapshot
 class PerceptionWorkflow:
     def __init__(self):
         self.network_sensor = NetworkSensor()
@@ -40,7 +40,17 @@ class PerceptionWorkflow:
 
     def _build_snapshot(self, state: PerceptionGraphState):
         try:
-            return {"build_snapshot": True}
+            snapshot = OpsSnapshot(
+                link_res=dict(self.link_budget_analyzer.residual_bw),
+                network_topo=self.topology_manager.topology,
+                clusters_graph=self.topology_manager.cluster_graph,
+                services=dict(self.link_budget_analyzer.services)
+            )
+            return {
+                "snapshot": snapshot,
+                "build_snapshot": True,
+                "error": None
+                }
         except Exception:
             raise RuntimeError("build snapshot failed")
 

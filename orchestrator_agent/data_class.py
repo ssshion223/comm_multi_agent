@@ -23,3 +23,6 @@ class WorkflowState(TypedDict):
 @dataclass(frozen=True)
 class Decision:
     action: str
+
+class InitializationError(RuntimeError):
+    pass

@@ -1,5 +1,6 @@
 from a2a_utility import BaseAgentExecutor
 from ..body import OpsAgent
+from .serializer import serialize
 class OpsAgentExecutor(BaseAgentExecutor):
     def __init__(self, ops_agent: OpsAgent):
         super().__init__()
@@ -12,6 +13,8 @@ class OpsAgentExecutor(BaseAgentExecutor):
             result = await self.ops_agent.perception_initial_acquire()
         if message_type == "OPS_SYNC_NET_STATE":
             result = await self.ops_agent.perception_sync_net_state()
+        if message_type == "OPS_REPORT_CONTEXT":
+            ...
         if result.get("error"):
             return {
                 "status": "failed",
@@ -21,7 +24,7 @@ class OpsAgentExecutor(BaseAgentExecutor):
         else:
             return {
                 "status": "success",
-                "payload": {"snapshot": result["snapshot"]},
+                "payload": {"snapshot": serialize(result["snapshot"])},
                 "error": None
             }
 def create_ops_agent_executor(ops_agent: OpsAgent):

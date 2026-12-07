@@ -73,11 +73,10 @@ class Event:
 
 @dataclass(frozen=True)
 class OpsSnapshot:
-    snapshot_id: str
-    initialized: bool
     link_res: dict[str, int]
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
+    services: dict[str, Service]
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):
@@ -85,11 +84,14 @@ class OpsGraphState(TypedDict, total=False):
     events: list[dict]
     ops_initialized: bool
     budget_updatged: bool
-    snapshot_id: str
     snapshot: OpsSnapshot
     error: str | None = None
 
+# @dataclass(frozen=True)
+# class RouteChangeSet:
+#     changes: list[str] # list[业务名]：给xx业务分配了新的路径
+#     error: str | None = None
 @dataclass(frozen=True)
-class RouteChangeSet:
-    changes: list[str] # list[业务名]：给xx业务分配了新的路径
-    error: str | None = None
+class OpsReportContext:
+    events: list[dict]
+    assigend_service_ids: list[str]
