@@ -92,6 +92,6 @@ class OpsGraphState(TypedDict, total=False):
 #     changes: list[str] # list[业务名]：给xx业务分配了新的路径
 #     error: str | None = None
 @dataclass(frozen=True)
-class OpsReportContext:
+class OpsReportJob:
     events: list[dict]
-    assigend_service_ids: list[str]
+    assigned_services: list[str]

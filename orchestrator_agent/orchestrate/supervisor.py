@@ -15,7 +15,7 @@ class Supervisor:
                 next_action="invoke_ops",
                 ops_message_type="OPS_SYNC_NET_STATE"
             )
-        if state.get("route_result") is None:
+        if state.get("assigned_services") is None:
             return Decision(
                 next_action="invoke_resctl",
                 resctl_message_type="PLAN_PATH"

@@ -17,7 +17,7 @@ class OrchestrateGraphState(TypedDict):
     resctl_message_type: Literal["PLAN_PATH"] | None
     ops_initialized: bool
     ops_snapshot: dict | None
-    route_result: dict | None
+    assigned_services: list[str] | None
     report_job_submitted: bool
     error: str | None
 

@@ -52,8 +52,8 @@ class RecoveryPlanner:
                             "是否存在Ops快照": state.get(
                                 "ops_snapshot"
                             ) is not None,
-                            "是否存在路径规划结果": state.get(
-                                "route_result"
+                            "是否存在重新规划": state.get(
+                                "assigned_services"
                             ) is not None,
                             "报告任务是否已提交": state.get(
                                 "report_job_submitted"

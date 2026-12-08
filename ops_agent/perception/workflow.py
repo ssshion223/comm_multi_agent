@@ -5,10 +5,11 @@ from .state import PerceptionGraphState
 from langgraph.graph import START, END, StateGraph
 from ..data_class import OpsSnapshot
 class PerceptionWorkflow:
-    def __init__(self):
+    def __init__(self, report_event_queue=None):
         self.network_sensor = NetworkSensor()
         self.topology_manager = TopologyManager()
         self.link_budget_analyzer = LinkBudgetAnalyzer()
+        self.report_event_queue = report_event_queue
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -25,6 +26,7 @@ class PerceptionWorkflow:
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()
+            self.report_event_queue.put(events)
             self.topology_manager.topo_event_update(events)
             self.link_budget_analyzer.service_event_update(events, self.network_sensor.client)
             return {"sync_net_state": True, "error": None}

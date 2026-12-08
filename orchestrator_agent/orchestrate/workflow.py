@@ -61,12 +61,12 @@ class OrchestrateWorkflow:
             response = await self.resctl_dispatcher.dispatch(state=state)
             if response.get("status") == "success":
                 return {
-                    "route_result": response["payload"]["route_result"],
+                    "assigned_services": response["payload"]["assigned_services"],
                     "error": None
                 }
             if response.get("status") == "failed":
                 return {
-                    "route_result": None,
+                    "assigned_services": None,
                     "error": response.get("error", "unknown resctl agent error")
                 }
         except Exception:
@@ -118,7 +118,7 @@ class OrchestrateWorkflow:
             return await self.graph.ainvoke({
                 "ops_initialized": False,
                 "ops_snapshot": None,
-                "route_result": None,
+                "assigned_services": None,
                 "report_job_submitted": False,
                 "error": None,
                 "ops_message_type": None,
@@ -132,7 +132,7 @@ class OrchestrateWorkflow:
             return await self.graph.ainvoke({
                 "ops_initialized": True,
                 "ops_snapshot": None,
-                "route_result": None,
+                "assigned_services": None,
                 "report_job_submitted": False,
                 "error": None,
                 "ops_message_type": None,

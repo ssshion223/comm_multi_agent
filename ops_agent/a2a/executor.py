@@ -1,6 +1,7 @@
 from a2a_utility import BaseAgentExecutor
 from ..body import OpsAgent
 from .serializer import serialize
+from ..data_class import OpsReportJob
 class OpsAgentExecutor(BaseAgentExecutor):
     def __init__(self, ops_agent: OpsAgent):
         super().__init__()
@@ -14,7 +15,17 @@ class OpsAgentExecutor(BaseAgentExecutor):
         if message_type == "OPS_SYNC_NET_STATE":
             result = await self.ops_agent.perception_sync_net_state()
         if message_type == "OPS_REPORT_CONTEXT":
-            ...
+            events = self.ops_agent.report_event_queue.get_nowait()
+            job = OpsReportJob(
+                events=events,
+                assigned_services=request["payload"]["assigned_services"]
+            )
+            await self.ops_agent.report_job_queue.put(job)
+            return {
+                "status": "success",
+                "payload": {"report_job_submitted": True},
+                "error": None
+            }
         if result.get("error"):
             return {
                 "status": "failed",

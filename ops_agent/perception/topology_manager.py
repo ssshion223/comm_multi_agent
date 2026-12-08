@@ -9,7 +9,7 @@ from ..data_class import (
     ClusterGraph
 )
 from collections import deque
-JSON_DIR = Path(__file__).resolve().parent.parent / "json"
+JSON_DIR = Path(__file__).resolve().parent.parent.parent / "json"
 DEFAULT_TOPOLOGY_PATH = JSON_DIR / "topology.json"
 DEFAULT_LINKS_PATH = JSON_DIR / "links.json"
 
@@ -172,8 +172,8 @@ class TopologyManager:
             event_type = event["type"]
             if event_type == "service_state_changed":
                 continue
-            link = self.topology.links[event["payload"]["linkId"]]
             if event_type == "link_state_changed":
+                link = self.topology.links[event["payload"]["linkId"]]
                 if event["payload"]["event"] == "param_change":
                     qos = event["payload"]["params"]
                     link.link_qos.bandwidth_bps = qos["bandwidthBps"]

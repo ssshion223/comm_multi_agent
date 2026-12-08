@@ -1,11 +1,15 @@
+import asyncio
 from .a2a import create_ops_server
 from .body import OpsAgent
 
-def main():
+async def main():
     ops_agent = OpsAgent()
-    server = create_ops_server(ops_agent=ops_agent)
-    server.run()
+    ops_agent.start()
+    try:
+        await server = create_ops_server(ops_agent=ops_agent)
+    finally:
+        await ops_agent.stop()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
