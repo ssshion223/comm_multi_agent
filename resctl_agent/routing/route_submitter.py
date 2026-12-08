@@ -22,7 +22,7 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
 
-    def submit(self, service: Service, path: CandidatePath,
+    def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
         request_id = request_id or f'route-{uuid4().hex}'
         self.request_ids[service.service_id] = request_id
@@ -37,9 +37,10 @@ class RouteSubmitter:
         self.receipts[service.service_id] = response
         return response
 
-    def submit_result(self, result: PlanningResult, services: Sequence[Service],
+    def _submit_result(self, result: PlanningResult, services: Sequence[Service],
                       request_ids: Mapping[str, str] | None = None,
-                      fallback: FallbackPlanningResult | None = None) -> dict[str, dict]:
+                      fallback: FallbackPlanningResult | None = None,
+                      paths_snapshot: Mapping[str, Sequence[str]] | None = None) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
         self.receipts = {}
@@ -56,7 +57,11 @@ class RouteSubmitter:
                 raise ValueError('Complete planning result must cover all test services')
         self.result = result
         for sid, path in routes.items():
-            self.submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
+            current_path = (paths_snapshot[sid] if paths_snapshot is not None
+                            else by_id[sid].paths)
+            if tuple(current_path) == tuple(path.link_ids):
+                continue
+            self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
         return dict(self.receipts)
 
 
@@ -71,10 +76,12 @@ class RouteSubmitter:
             owned = False
         try:
             submitter = cls(client)
-            receipts = submitter.submit_result(
+            receipts = submitter._submit_result(
                 state['planning_result'], list(state['services'].values()),
-                fallback=state['fallback_result'])
-            return {'submission_receipts': receipts,
+                fallback=state['fallback_result'],
+                paths_snapshot=state['service_paths_snapshot'])
+            return {'modified_service_ids': list(receipts),
+                    'submission_receipts': receipts,
                     'submission_request_ids': dict(submitter.request_ids)}
         finally:
             if owned:

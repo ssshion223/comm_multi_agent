@@ -14,18 +14,18 @@ class RoutingWorkflow:
         self.client = client
         self.graph = self._build_graph()
 
-    def path_finder(self, state: RoutingGraphState) -> dict:
+    def _path_finder(self, state: RoutingGraphState) -> dict:
         return PathFinder(
             state["network_topo"], state["clusters_graph"], state["link_res"]
         ).compute(state)
 
-    def route_planner(self, state: RoutingGraphState) -> dict:
+    def _route_planner(self, state: RoutingGraphState) -> dict:
         return RoutePlanner(state["link_res"]).plan(state)
 
-    def fallback_planner(self, state: RoutingGraphState) -> dict:
+    def _fallback_planner(self, state: RoutingGraphState) -> dict:
         return FallbackPlanner().plan(state)
 
-    def route_submitter(self, state: RoutingGraphState) -> dict:
+    def _route_submitter(self, state: RoutingGraphState) -> dict:
         return RouteSubmitter.run(state, self.client)
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
@@ -38,10 +38,10 @@ class RoutingWorkflow:
         from langgraph.graph import START, END, StateGraph
 
         builder = StateGraph(RoutingGraphState)
-        builder.add_node("path_finder", self.path_finder)
-        builder.add_node("route_planner", self.route_planner)
-        builder.add_node("fallback_planner", self.fallback_planner)
-        builder.add_node("route_submitter", self.route_submitter)
+        builder.add_node("path_finder", self._path_finder)
+        builder.add_node("route_planner", self._route_planner)
+        builder.add_node("fallback_planner", self._fallback_planner)
+        builder.add_node("route_submitter", self._route_submitter)
         builder.add_edge(START, "path_finder")
         builder.add_edge("path_finder", "route_planner")
         builder.add_conditional_edges(
@@ -59,6 +59,8 @@ class RoutingWorkflow:
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],
             services=data["services"],
+            service_paths_snapshot={sid: list(service.paths)
+                                    for sid, service in data["services"].items()},
         )
         if "fallback_options" in data:
             state["fallback_options"] = data["fallback_options"]

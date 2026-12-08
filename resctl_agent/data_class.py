@@ -151,5 +151,7 @@ class RoutingState(RoutingInput, total=False):
     all_routes: dict[str, CandidatePath]
     fallback_options: dict[str, int]
 
+    service_paths_snapshot: dict[str, list[str]]
+    modified_service_ids: list[str]
     submission_receipts: dict[str, dict]
     submission_request_ids: dict[str, str]

@@ -1,12 +1,12 @@
-﻿"""Submission graph regressions with no simulator writes."""
+"""Submission graph regressions with no simulator writes."""
 import asyncio
 import copy
 import unittest
 from unittest.mock import patch
 
 from resctl_agent.routing import RoutingWorkflow
-from resctl_agent.service.executor import decode_input
-from resctl_agent.service.test_service import payload
+from resctl_agent.a2a.serializer import decode_input
+from resctl_agent.a2a.test_service import payload
 
 
 class Transport:
@@ -31,6 +31,27 @@ class SubmissionTests(unittest.TestCase):
                 self.assertEqual(client.calls[0][1]['segments'], [{'type': 'link', 'id': 'L'}])
                 self.assertEqual(set(result['submission_receipts']), set(result['all_routes']))
                 self.assertEqual(bool(result['fallback_result'].routes), residual == 0)
+
+    def test_unchanged_paths_are_not_submitted(self):
+        data = payload()
+        data['services']['s']['paths'] = ['L']
+        client = Transport()
+        result = RoutingWorkflow(client).routing_plan(decode_input(data))
+        self.assertEqual(result['service_paths_snapshot'], {'s': ['L']})
+        self.assertEqual(client.calls, [])
+        self.assertEqual(result['modified_service_ids'], [])
+        self.assertEqual(result['submission_receipts'], {})
+
+    def test_only_changed_paths_are_submitted(self):
+        data = payload()
+        data['services']['s']['paths'] = ['L']
+        data['services']['t'] = copy.deepcopy(data['services']['s'])
+        data['services']['t'].update(service_id='t', paths=[])
+        client = Transport()
+        result = RoutingWorkflow(client).routing_plan(decode_input(data))
+        self.assertEqual([call[0] for call in client.calls], ['/services/t/path'])
+        self.assertEqual(result['modified_service_ids'], ['t'])
+        self.assertEqual(result['service_paths_snapshot'], {'s': ['L'], 't': []})
 
     def test_default_client_is_created_and_closed(self):
         with patch('http_utility.sim_client.SimClient') as factory:
@@ -66,3 +87,5 @@ class SubmissionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+

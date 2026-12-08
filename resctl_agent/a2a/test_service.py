@@ -50,7 +50,7 @@ class ServiceTests(unittest.TestCase):
              'from http_utility.sim_client import SimClient; '
              'SimClient.post_json = lambda self, path, body: '
              '{"code": 0, "data": {"result": "accepted"}}; '
-             'from resctl_agent.service.server import main; main()',
+             'from resctl_agent.a2a.server import main; main()',
              '--port', str(port)],
             cwd=Path(__file__).resolve().parents[2],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -83,7 +83,7 @@ class ServiceTests(unittest.TestCase):
         try:
             task = None
             async for event in client.send_message(SendMessageRequest(message=new_data_message(
-                    data=data, media_type='application/json', role=Role.ROLE_USER))):
+                    data={"type": "PLAN_PATH", "payload": {"opsSnapshot": data}}, media_type='application/json', role=Role.ROLE_USER))):
                 if event.HasField('task'):
                     task = event.task
             self.assertIsNotNone(task)
@@ -93,7 +93,9 @@ class ServiceTests(unittest.TestCase):
 
     def result(self, task):
         self.assertEqual(task.status.state, TaskState.TASK_STATE_COMPLETED)
-        return get_data_parts(task.artifacts[0].parts)[0]
+        response = get_data_parts(task.artifacts[0].parts)[0]
+        self.assertEqual(response["status"], "success")
+        return response["payload"]["route_result"]
 
     def test_discovery_and_normal_plan(self):
         self.assertEqual(self.card['name'], 'resctl_agent')
@@ -102,6 +104,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(set(result['planning_result']['accepted']), {'s'})
         self.assertFalse(result['fallback_result']['routes'])
         self.assertEqual(set(result['submission_receipts']), {'s'})
+        self.assertEqual(result['modified_service_ids'], ['s'])
 
     def test_concurrent_requests_are_isolated(self):
         normal = payload()
@@ -116,26 +119,26 @@ class ServiceTests(unittest.TestCase):
 
     def test_failure_and_subsequent_recovery(self):
         task = asyncio.run(self.send({}))
-        self.assertEqual(task.status.state, TaskState.TASK_STATE_FAILED)
+        self.assertEqual(get_data_parts(task.artifacts[0].parts)[0]["status"], "failed")
         self.result(asyncio.run(self.send(payload())))
 
     def test_missing_cluster_field_is_not_filled(self):
         data = payload()
         del data['clusters_graph']['clusters']['c']['gnd_adjacency']
         task = asyncio.run(self.send(data))
-        self.assertEqual(task.status.state, TaskState.TASK_STATE_FAILED)
+        self.assertEqual(get_data_parts(task.artifacts[0].parts)[0]["status"], "failed")
 
     def test_offline_link_still_blocks_route(self):
         data = payload()
         data['network_topo']['links']['L']['up'] = False
         task = asyncio.run(self.send(data))
-        self.assertEqual(task.status.state, TaskState.TASK_STATE_FAILED)
+        self.assertEqual(get_data_parts(task.artifacts[0].parts)[0]["status"], "failed")
 
     def test_unmet_qos_still_blocks_route(self):
         data = payload()
         data['services']['s']['requirement']['bandwidth_bps'] = 20
         task = asyncio.run(self.send(data))
-        self.assertEqual(task.status.state, TaskState.TASK_STATE_FAILED)
+        self.assertEqual(get_data_parts(task.artifacts[0].parts)[0]["status"], "failed")
 
 
 if __name__ == '__main__':
