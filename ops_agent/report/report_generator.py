@@ -1,6 +1,7 @@
 import json
 
 from llm import create_llm_client
+from config.configuration import llm_model
 
 from .state import ReportGraphState
 
@@ -8,7 +9,7 @@ from .state import ReportGraphState
 class ReportGenerator:
     def __init__(self):
         self.llm_client = create_llm_client()
-        self.model = "local"
+        self.model = llm_model
 
     async def process(self, state: ReportGraphState) -> dict:
         response = await self.llm_client.chat.completions.create(

@@ -19,7 +19,7 @@ class ReportContextBuilder:
             elif event_type == "node_state_changed":
                 events.append({
                     "事件类型": "节点状态变化",
-                    "对象": payload["node_id"],
+                    "对象": payload.get("nodeId", payload.get("node_id")),
                 })
             elif event_type == "service_state_changed":
                 events.append({

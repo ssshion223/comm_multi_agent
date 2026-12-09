@@ -1,6 +1,7 @@
 import json
 import time
 import queue
+import logging
 from http_utility import SimClient
 from pathlib import Path
 from threading import Thread
@@ -35,10 +36,23 @@ class NetworkSensor:
             #     json.dump(service_res["data"], f, ensure_ascii=False, indent=4)
             service_ids: list[str] = [service["serviceId"] for service in service_res["data"]["services"]]
             service_details = self.client.get_json_many(path="/services", ids=service_ids)
+            # Retry failed responses only; missing QoS fields use per-type means downstream.
+            for attempt in range(2):
+                incomplete = [sid for sid, value in service_details.items()
+                              if value.get("code") != 0]
+                if not incomplete:
+                    break
+                logging.warning("Retrying incomplete service details: %s", incomplete)
+                time.sleep(1)
+                service_details.update(self.client.get_json_many(path="/services", ids=incomplete))
+            invalid = [sid for sid, value in service_details.items() if value.get("code") != 0]
+            if invalid:
+                raise RuntimeError(f"Invalid service responses after retry: {invalid}")
             with open(f"{self.ws}/json/services.json", "w", encoding="utf-8") as f:
                 json.dump(service_details, f, ensure_ascii=False, indent=4)
             return True
         except Exception:
+            logging.exception("Initial remote acquisition failed")
             raise RuntimeError("initial acquisition failed")
 
     def start_event_poll(self):

@@ -1,12 +1,41 @@
 import json
+import logging
 from pathlib import Path
+from threading import RLock, Event, Thread
+from copy import deepcopy
 
 from ..data_class import QoS, Service, NetworkTopology
 
 SERVICE_PATH = Path(__file__).resolve().parent.parent.parent / "json" / "services.json"
 
+# Per-type arithmetic means from yz_module/inputs/sce10_initial.json (500 services).
+DEFAULT_REQUIREMENTS = {'data': {'delayMs': 428.81081081081084,
+          'jitterMs': 30.956756756756757,
+          'bandwidthBps': 984470,
+          'ber': 0.0003171891891891892,
+          'packetLossRate': 0.05848648648648649},
+ 'image': {'delayMs': 352.5833333333333,
+           'jitterMs': 44.775,
+           'bandwidthBps': 2125250,
+           'ber': 5.6416666666666665e-05,
+           'packetLossRate': 0.031625},
+ 'voice': {'delayMs': 191.08695652173913,
+           'jitterMs': 19.855072463768117,
+           'bandwidthBps': 34017,
+           'ber': 0.00031695652173913043,
+           'packetLossRate': 0.02007246376811594},
+ 'video': {'delayMs': 261.1904761904762,
+           'jitterMs': 31.333333333333332,
+           'bandwidthBps': 4571429,
+           'ber': 5.1428571428571436e-05,
+           'packetLossRate': 0.021230158730158728}}
+
 class LinkBudgetAnalyzer:
     def __init__(self):
+        self.services_lock = RLock()
+        self._missing_qos = set()
+        self._qos_stop = Event()
+        self._qos_thread = None
         self.services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
@@ -15,8 +44,12 @@ class LinkBudgetAnalyzer:
             service_data = json.load(f)
         services: dict[str, Service] = {}
         for item in service_data.values():
+            if item.get("code") != 0:
+                raise ValueError(f"Invalid service response: {item.get('code')} {item.get('msg')}")
             item = item["data"]
-            requirement = item["requirement"]
+            requirement = item.get("requirement") or {}
+            if not self._complete_qos(requirement):
+                self._missing_qos.add(item["serviceId"])
             service_id = item["serviceId"]
             service_path = item["path"]
             paths = [
@@ -36,19 +69,69 @@ class LinkBudgetAnalyzer:
                 dst_node_id=item["dstNodeId"],
                 priority=item["priority"],
                 status=item["status"] == "running",
-                requirement=QoS(
-                    delay_ms=requirement["delayMs"],
-                    jitter_ms=requirement["jitterMs"],
-                    bandwidth_bps=int(requirement["bandwidthBps"]),
-                    ber=requirement["ber"],
-                    packet_loss_rate=requirement["packetLossRate"],
-                ),
+                requirement=self._qos_for(item["serviceType"], requirement),
                 paths=paths,
             )
             services[service.service_id] = service
 
-        self.services = services
+        with self.services_lock:
+            self.services = services
         return self.services
+
+    @staticmethod
+    def _qos_for(service_type, requirement):
+        defaults = DEFAULT_REQUIREMENTS[service_type]
+        values = {key: requirement.get(key) if requirement.get(key) is not None else value
+                  for key, value in defaults.items()}
+        return QoS(values["delayMs"], values["jitterMs"], int(values["bandwidthBps"]),
+                   values["ber"], values["packetLossRate"])
+
+    @staticmethod
+    def _complete_qos(requirement):
+        return all(requirement.get(key) is not None for key in
+                   ("delayMs", "jitterMs", "bandwidthBps", "ber", "packetLossRate"))
+
+    def services_snapshot(self):
+        with self.services_lock:
+            return deepcopy(self.services)
+
+    def start_qos_retry(self, client):
+        with self.services_lock:
+            self._start_qos_retry_locked(client)
+
+    def _start_qos_retry_locked(self, client):
+        if not self._missing_qos or self._qos_stop.is_set():
+            return
+        if self._qos_thread and self._qos_thread.is_alive():
+            return
+        def retry():
+            while not self._qos_stop.is_set():
+                with self.services_lock:
+                    pending = list(self._missing_qos)
+                    if not pending:
+                        self._qos_thread = None
+                        return
+                for service_id in pending:
+                    if self._qos_stop.is_set():
+                        return
+                    try:
+                        response = client.get_json(path=f"/services/{service_id}")
+                        requirement = (response.get("data") or {}).get("requirement") or {}
+                        if response.get("code") != 0 or not self._complete_qos(requirement):
+                            continue
+                        qos = QoS(requirement["delayMs"], requirement["jitterMs"],
+                                  int(requirement["bandwidthBps"]), requirement["ber"],
+                                  requirement["packetLossRate"])
+                        with self.services_lock:
+                            service = self.services.get(service_id)
+                            if service is not None:
+                                service.requirement = qos
+                                self._missing_qos.discard(service_id)
+                    except Exception:
+                        logging.warning("QoS retry failed for %s", service_id, exc_info=True)
+                self._qos_stop.wait(1)
+        self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
+        self._qos_thread.start()
 
     def service_event_update(self, event_list: list[dict], client):
         for event in event_list:
@@ -60,15 +143,16 @@ class LinkBudgetAnalyzer:
             is_running = status == "running"
 
             if service_id in self.services:
-                service = self.services[service_id]
-                service.status = is_running
+                with self.services_lock:
+                    service = self.services[service_id]
+                    service.status = is_running
             else:
                 if is_running:
                     service_res = client.get_json(
                         path=f"/services/{service_id}"
                     )
                     service_data = service_res["data"]
-                    requirement = service_data["requirement"]
+                    requirement = service_data.get("requirement") or {}
                     service_path = service_data["path"]
                     paths = [
                         segment["id"]
@@ -89,16 +173,14 @@ class LinkBudgetAnalyzer:
                         dst_node_id=service_data["dstNodeId"],
                         priority=service_data["priority"],
                         status=is_running,
-                        requirement=QoS(
-                            delay_ms=requirement["delayMs"],
-                            jitter_ms=requirement["jitterMs"],
-                            bandwidth_bps=int(requirement["bandwidthBps"]),
-                            ber=requirement["ber"],
-                            packet_loss_rate=requirement["packetLossRate"],
-                        ),
+                        requirement=self._qos_for(service_data["serviceType"], requirement),
                         paths=paths,
                     )
-                    self.services[service_id] = service
+                    with self.services_lock:
+                        self.services[service_id] = service
+                        if not self._complete_qos(requirement):
+                            self._missing_qos.add(service_id)
+                    self.start_qos_retry(client)
 
     @staticmethod
     def _service_directed_hops(
@@ -146,7 +228,7 @@ class LinkBudgetAnalyzer:
             residual_bw[f"pos-{link_id}"] = capacity
             residual_bw[f"neg-{link_id}"] = capacity
 
-        for service in self.services.values():
+        for service in self.services_snapshot().values():
             if not service.status:
                 continue
             if service.category != "background":
@@ -163,7 +245,7 @@ class LinkBudgetAnalyzer:
     #         ) -> dict[str, Service]:
     #     self.affected_services = {}
 
-    #     for service in self.services.values():
+    #     for service in self.services_snapshot().values():
     #         if service.category != "test":
     #             continue
 

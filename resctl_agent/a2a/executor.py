@@ -21,7 +21,10 @@ class ResctlAgentExecutor(BaseAgentExecutor):
             route_result = to_jsonable({key: result[key] for key in (
                 "planning_result", "fallback_result", "all_routes",
                 "submission_receipts", "submission_request_ids", "modified_service_ids")})
-            return {"status": "success", "payload": {"route_result": route_result}, "error": None}
+            return {"status": "success", "payload": {
+                "route_result": route_result,
+                "assigned_services": list(result["modified_service_ids"]),
+            }, "error": None}
         except Exception as error:
             return {"status": "failed", "payload": None,
                     "error": f"{type(error).__name__}: {error}"}

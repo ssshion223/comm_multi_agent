@@ -16,6 +16,7 @@ class OpsAgent:
     def start(self):
         self.report_worker.start()
     async def stop(self):
+        self.perception_workflow.link_budget_analyzer._qos_stop.set()
         await self.report_worker.stop()
 
     async def perception_initial_acquire(self):

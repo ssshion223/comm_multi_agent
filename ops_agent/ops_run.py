@@ -6,7 +6,8 @@ async def main():
     ops_agent = OpsAgent()
     ops_agent.start()
     try:
-        await server = create_ops_server(ops_agent=ops_agent)
+        server = create_ops_server(ops_agent=ops_agent)
+        await server.run_async()
     finally:
         await ops_agent.stop()
 

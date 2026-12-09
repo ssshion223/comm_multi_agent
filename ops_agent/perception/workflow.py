@@ -1,4 +1,5 @@
 from .network_sensor import NetworkSensor
+import logging
 from .topology_manager import TopologyManager
 from .link_budget_analyzer import LinkBudgetAnalyzer
 from .state import PerceptionGraphState
@@ -18,9 +19,11 @@ class PerceptionWorkflow:
                 raise RuntimeError("initial acquisition failed")
             self.topology_manager.load()
             self.link_budget_analyzer.load_services()
+            self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
             self.network_sensor.start_event_poll()
             return {"initial_acquired": True, "error": None}
         except Exception:
+            logging.exception("Initial perception failed")
             raise RuntimeError("initial perception failed")
         
     def _sync_net_state(self, state: PerceptionGraphState):
@@ -42,11 +45,15 @@ class PerceptionWorkflow:
 
     def _build_snapshot(self, state: PerceptionGraphState):
         try:
+            # Keep all services internally for background bandwidth accounting;
+            # only test services are candidates for downstream route planning.
+            services = self.link_budget_analyzer.services_snapshot()
             snapshot = OpsSnapshot(
                 link_res=dict(self.link_budget_analyzer.residual_bw),
                 network_topo=self.topology_manager.topology,
                 clusters_graph=self.topology_manager.cluster_graph,
-                services=dict(self.link_budget_analyzer.services)
+                services={sid: service for sid, service in services.items()
+                          if service.category == "test"}
             )
             return {
                 "snapshot": snapshot,
