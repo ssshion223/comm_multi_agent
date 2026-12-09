@@ -1,5 +1,4 @@
 
-import os
 from a2a.client import ClientConfig, ClientCallContext, create_client
 from a2a.helpers import get_data_parts, new_data_message
 from a2a.types import Role, SendMessageRequest, TaskState
@@ -15,7 +14,7 @@ class AgentClient:
             client_config=ClientConfig(streaming=False)
         )
 
-    async def call(self, data: dict, timeout: float | None = None) -> dict:
+    async def call(self, data: dict, timeout: float = 10) -> dict:
         request = SendMessageRequest(
             message=new_data_message(
                 data=data,
@@ -23,7 +22,7 @@ class AgentClient:
                 role=Role.ROLE_USER
             )
         )
-        context = ClientCallContext(timeout=timeout if timeout is not None else float(os.getenv("A2A_TIMEOUT_SECONDS", "120")))
+        context = ClientCallContext(timeout=timeout)
         result = None
         async for event in self.client.send_message(request, context=context):
             if not event.HasField("task"):

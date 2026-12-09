@@ -1,10 +1,11 @@
 import asyncio
 from .a2a import create_ops_server
 from .body import OpsAgent
+from config.configuration import orchestrator_url
 
 async def main():
-    ops_agent = OpsAgent()
-    ops_agent.start()
+    ops_agent = OpsAgent(orchestrator_url=orchestrator_url)
+    await ops_agent.start()
     try:
         server = create_ops_server(ops_agent=ops_agent)
         await server.run_async()

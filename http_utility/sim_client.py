@@ -1,5 +1,4 @@
 import requests
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,14 +15,12 @@ class SimClient:
             base_url: str = sim_base_url,
             token: str = sim_token,
             agent_id: str = sim_agent_id,
-            timeout: float | None = None,
-            max_workers: int | None = None,
-            max_queries_persec: float | None = None
+            timeout: float = 5,
+            max_workers: int = 24,
+            max_queries_persec: float = 80
             ):
         self._base_url = base_url.rstrip("/")
-        self._timeout = timeout if timeout is not None else float(os.getenv("SIM_TIMEOUT_SECONDS", "30"))
-        max_workers = max_workers if max_workers is not None else int(os.getenv("SIM_MAX_WORKERS", "4"))
-        max_queries_persec = max_queries_persec if max_queries_persec is not None else float(os.getenv("SIM_MAX_QUERIES_PER_SECOND", "10"))
+        self._timeout = timeout
         self._headers = {
             "X-Open-Token": token,
             "X-Agent-Id": agent_id

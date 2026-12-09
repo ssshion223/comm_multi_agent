@@ -1,7 +1,7 @@
 """Dispatch resource-control A2A commands."""
 from a2a_utility import BaseAgentExecutor
 from ..body import ResctlAgent
-from .serializer import decode_input, to_jsonable
+from .serializer import decode_input
 
 
 class ResctlAgentExecutor(BaseAgentExecutor):
@@ -18,11 +18,7 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 raise ValueError("payload.opsSnapshot must be a complete snapshot object")
             data = decode_input(payload["opsSnapshot"])
             result = await self.resctl_agent.start_async(data)
-            route_result = to_jsonable({key: result[key] for key in (
-                "planning_result", "fallback_result", "all_routes",
-                "submission_receipts", "submission_request_ids", "modified_service_ids")})
             return {"status": "success", "payload": {
-                "route_result": route_result,
                 "assigned_services": list(result["modified_service_ids"]),
             }, "error": None}
         except Exception as error:

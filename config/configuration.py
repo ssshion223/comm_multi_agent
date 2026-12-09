@@ -17,3 +17,7 @@ sim_agent_id = os.getenv("SIM_AGENT_ID", "B03-20261109-0008")
 # Local agent services; override when agents run in separate containers.
 ops_url = os.getenv("OPS_URL", "http://127.0.0.1:9001")
 resctl_url = os.getenv("RESCTL_URL", "http://127.0.0.1:9003")
+orchestrator_url = os.getenv(
+    "ORCHESTRATOR_URL",
+    "http://127.0.0.1:9002",
+)

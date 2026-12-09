@@ -1,5 +1,3 @@
-"""Run with python -m resctl_agent.a2a.server --port 9003."""
-import argparse
 from a2a.types import AgentSkill
 from a2a_utility import create_agent_card, create_agent_server
 from ..body import ResctlAgent
@@ -24,13 +22,13 @@ def create_resctl_server(resctl_agent: ResctlAgent, host=DEFAULT_HOST, port=DEFA
         agent_card=card, host=host, port=port)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    args = parser.parse_args()
-    create_resctl_server(ResctlAgent(), host=args.host, port=args.port).run()
+# def main():
+#     parser = argparse.ArgumentParser(description=__doc__)
+#     parser.add_argument("--host", default=DEFAULT_HOST)
+#     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+#     args = parser.parse_args()
+#     create_resctl_server(ResctlAgent(), host=args.host, port=args.port).run()
 
 
-if __name__ == "__main__":
-    main()
+# if __name__ == "__main__":
+#     main()

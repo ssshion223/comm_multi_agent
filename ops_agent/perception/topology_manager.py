@@ -187,7 +187,7 @@ class TopologyManager:
                     link.up = False
             if event_type == "node_state_changed":
                 payload = event["payload"]
-                node_id = payload.get("nodeId", payload.get("node_id"))
+                node_id = payload["nodeId"]
                 self.topology.nodes[node_id].online = payload["state"] == "online"
             # if event_type == "service_state_changed":
             #     if event["payload"]["event"] 
