@@ -23,6 +23,11 @@ class NetworkSensor:
         services_path = "/services"
         try:
             topo_res = self.client.get_json(path=topo_path)
+            if int(topo_res["code"]) != 0:
+                raise RuntimeError(
+                    f"topology acquisition failed: "
+                    f"code={topo_res['code']}, msg={topo_res.get('msg')}"
+                )
             link_res = self.client.get_json(path=links_path)
             service_res = self.client.get_json(path=services_path)
             if any(
@@ -42,8 +47,10 @@ class NetworkSensor:
             with open(f"{self.ws}/json/services.json", "w", encoding="utf-8") as f:
                 json.dump(service_details, f, ensure_ascii=False, indent=4)
             return True
-        except Exception:
-            raise RuntimeError("initial acquisition failed")
+        except Exception as error:
+            raise RuntimeError(
+                f"initial acquisition failed: {error}"
+            ) from error
 
     def start_event_poll(self):
         self._thread = Thread(

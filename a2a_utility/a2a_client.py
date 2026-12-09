@@ -14,7 +14,7 @@ class AgentClient:
             client_config=ClientConfig(streaming=False)
         )
 
-    async def call(self, data: dict, timeout: float = 10) -> dict:
+    async def call(self, data: dict, timeout: float = 120) -> dict:
         request = SendMessageRequest(
             message=new_data_message(
                 data=data,
