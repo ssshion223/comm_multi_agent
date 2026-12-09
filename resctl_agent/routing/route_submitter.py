@@ -2,6 +2,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 from uuid import uuid4
+import time
 
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
@@ -26,6 +27,7 @@ class RouteSubmitter:
                request_id: str | None = None) -> dict:
         request_id = request_id or f'route-{uuid4().hex}'
         self.request_ids[service.service_id] = request_id
+        time.sleep(0.1)
         response = self.client.post_json(f'/services/{service.service_id}/path', {
             'requestId': request_id,
             'srcNodeId': service.src_node_id,
