@@ -146,6 +146,18 @@ class LinkBudgetAnalyzer:
                 with self.services_lock:
                     service = self.services[service_id]
                     service.status = is_running
+                if event["payload"]["pathChanged"] is True:
+                    service_res = client.get_json(
+                        path=f"/services/{service_id}"
+                    )
+                    service_path = service_res["data"]["path"]
+                    paths = [
+                        segment["id"]
+                        for segment in service_path["segments"]
+                        if segment["type"] == "link"
+                    ]
+                    with self.services_lock:
+                        self.services[service_id].paths = paths
             else:
                 if is_running:
                     service_res = client.get_json(

@@ -29,7 +29,16 @@ class PerceptionWorkflow:
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()
-            self.report_event_queue.put(events)
+            report_events = [
+                event
+                for event in events
+                if not (
+                    event["type"] == "service_state_changed"
+                    and event["payload"]["pathChanged"] is True
+                )
+            ]
+            if report_events:
+                self.report_event_queue.put(report_events)
             self.topology_manager.topo_event_update(events)
             self.link_budget_analyzer.service_event_update(events, self.network_sensor.client)
             return {"sync_net_state": True, "error": None}

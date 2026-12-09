@@ -67,15 +67,17 @@ class NetworkSensor:
                     path="/events",
                     params={"sinceTsUs": self._cursor, "limit": 1000}
                 )["data"]
-                events = [event
-                          for event in response["events"]
-                           if not (
-                               event["type"] == "service_state_changed"
-                               and event["payload"]["pathChanged"]
-                           ) is True ]
+                events = response["events"]
                 if events:
                     self.event_queue.put(events)
-                    self._notifier()
+                    needs_orchestrator = any(
+                        not (
+                            event["type"] == "service_state_changed"
+                            and event["payload"]["pathChanged"] is True
+                        )
+                        for event in events
+                    )
+                    self._notifier(needs_orchestrator)
                 self._cursor = int(response["nextSinceTsUs"])
             except:
                 pass

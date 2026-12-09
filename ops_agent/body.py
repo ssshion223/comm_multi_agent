@@ -13,6 +13,7 @@ class OpsAgent:
         self.orchestrator_url = orchestrator_url
         self.orchestrator_client = create_agent_client(self.orchestrator_url)
         self.orchestrator_connected = False
+        self.orchestrator_needed = False
         self.event_available = None
         self.notifier_task = None
         self.report_event_queue = queue.Queue()
@@ -25,8 +26,9 @@ class OpsAgent:
         loop = asyncio.get_running_loop()
         self.event_available = asyncio.Event()
         self.perception_workflow.network_sensor.bind_notifier(
-            lambda: loop.call_soon_threadsafe(
-                self.event_available.set
+            lambda needed: loop.call_soon_threadsafe(
+                self._signal_events,
+                needed,
             )
         )
         self.notifier_task = asyncio.create_task(
@@ -52,23 +54,34 @@ class OpsAgent:
         while True:
             await self.event_available.wait()
             self.event_available.clear()
+            needs_orchestrator = self.orchestrator_needed
+            self.orchestrator_needed = False
 
             try:
-                if not self.orchestrator_connected:
-                    await self.orchestrator_client.connect()
-                    self.orchestrator_connected = True
+                if needs_orchestrator:
+                    if not self.orchestrator_connected:
+                        await self.orchestrator_client.connect()
+                        self.orchestrator_connected = True
 
-                await self.orchestrator_client.call({
-                    "type": "EVENT_AVAILABLE",
-                    "payload": {},
-                })
+                    await self.orchestrator_client.call({
+                        "type": "EVENT_AVAILABLE",
+                        "payload": {},
+                    })
+                else:
+                    await self.perception_workflow.perception_sync_net_state()
             except Exception:
                 logging.exception(
-                    "Failed to notify orchestrator"
+                    "Failed to process available events"
                 )
                 self.orchestrator_connected = False
-                self.event_available.set()
+                self._signal_events(needs_orchestrator)
                 await asyncio.sleep(1)
+
+    def _signal_events(self, needs_orchestrator: bool):
+        self.orchestrator_needed = (
+            self.orchestrator_needed or needs_orchestrator
+        )
+        self.event_available.set()
 
     async def perception_initial_acquire(self):
         return await self.perception_workflow.perception_initialize()
