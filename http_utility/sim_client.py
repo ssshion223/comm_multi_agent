@@ -15,7 +15,7 @@ class SimClient:
             base_url: str = sim_base_url,
             token: str = sim_token,
             agent_id: str = sim_agent_id,
-            timeout: float = 5,
+            timeout: float = 1,
             max_workers: int = 24,
             max_queries_persec: float = 80
             ):
