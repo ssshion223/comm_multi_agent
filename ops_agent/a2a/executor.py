@@ -16,7 +16,10 @@ class OpsAgentExecutor(BaseAgentExecutor):
         if message_type == "OPS_SYNC_NET_STATE":
             result = await self.ops_agent.perception_sync_net_state()
         if message_type == "OPS_REPORT_CONTEXT":
-            events = self.ops_agent.report_event_queue.get_nowait()
+            if self.ops_agent.report_event_queue.empty():
+                events = []
+            else:
+                events = self.ops_agent.report_event_queue.get_nowait()
             job = OpsReportJob(
                 events=events,
                 assigned_services=request["payload"]["assigned_services"]
