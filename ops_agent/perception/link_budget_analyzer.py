@@ -136,7 +136,7 @@ class LinkBudgetAnalyzer:
     def service_event_update(self, event_list: list[dict], client):
         for event in event_list:
             event_type = event["type"]
-            if event_type != "service_state_changed":
+            if event_type != "service_state_changed" and event["payload"]["status"] != "failed":
                 continue
             service_id = event["payload"]["serviceId"]
             status = event["payload"]["status"]
