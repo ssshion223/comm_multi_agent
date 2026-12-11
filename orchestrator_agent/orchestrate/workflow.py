@@ -116,6 +116,7 @@ class OrchestrateWorkflow:
     async def network_initialize(self):
         try:
             return await self.graph.ainvoke({
+                "initialization": True,
                 "ops_initialized": False,
                 "ops_snapshot": None,
                 "assigned_services": None,
@@ -126,10 +127,13 @@ class OrchestrateWorkflow:
             })
         except InitializationError:
             raise InitializationError("initialize error")
+        finally:
+            await self.ops_client.call({"type": "OPS_RESUME_BACKGROUND", "payload": {}})
 
     async def event_update(self):
         try:
             return await self.graph.ainvoke({
+                "initialization": False,
                 "ops_initialized": True,
                 "ops_snapshot": None,
                 "assigned_services": None,

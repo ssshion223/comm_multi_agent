@@ -76,6 +76,7 @@ class Service:
     status: bool
     requirement: QoS
     paths: list[str]
+    qos_meet: bool | None = None
 
 class RoutingInput(TypedDict):
     # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.
@@ -146,6 +147,7 @@ class FallbackPlanningResult:
 
 class RoutingState(RoutingInput, total=False):
     """HTTP boundary supplies typed objects; nodes return replacement field updates."""
+    initialization: bool
     candidates: list[CandidateResult]
     planning_result: PlanningResult
     fallback_result: FallbackPlanningResult

@@ -13,5 +13,6 @@ class ResctlDispatcher:
     async def _send_plan_path_cmd(self, state):
         return await self.resctl_client.call({
             "type": "PLAN_PATH",
-            "payload": {"opsSnapshot": state.get("ops_snapshot")}
-        })   
+            "payload": {"opsSnapshot": state.get("ops_snapshot"),
+                        "initialization": state.get("initialization", False)}
+        }, timeout=86400 if state.get("initialization") else 120)

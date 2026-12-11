@@ -9,6 +9,9 @@ class OpsAgentExecutor(BaseAgentExecutor):
         self.ops_agent = ops_agent
 
     async def dispatch(self, request: dict) -> dict:
+        if request.get("type") == "OPS_RESUME_BACKGROUND":
+            self.ops_agent.perception_workflow.resume_background()
+            return {"status": "success", "payload": {}, "error": None}
         result = None
         message_type = request["type"]
         if message_type == "OPS_INITIALIZE":

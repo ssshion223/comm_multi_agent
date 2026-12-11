@@ -61,6 +61,7 @@ class Service:
     status: bool
     requirement: QoS
     paths: list[str]
+    qos_meet: bool | None = None
 
 @dataclass
 class Event:

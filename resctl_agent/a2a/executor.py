@@ -17,6 +17,7 @@ class ResctlAgentExecutor(BaseAgentExecutor):
             if not isinstance(payload, dict) or not isinstance(payload.get("opsSnapshot"), dict):
                 raise ValueError("payload.opsSnapshot must be a complete snapshot object")
             data = decode_input(payload["opsSnapshot"])
+            data["initialization"] = payload.get("initialization") is True
             result = await self.resctl_agent.start_async(data)
             return {"status": "success", "payload": {
                 "assigned_services": list(result["modified_service_ids"]),

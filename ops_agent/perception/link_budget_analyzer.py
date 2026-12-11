@@ -71,6 +71,7 @@ class LinkBudgetAnalyzer:
                 status=item["status"] == "running",
                 requirement=self._qos_for(item["serviceType"], requirement),
                 paths=paths,
+                qos_meet=(item.get("actual") or {}).get("qosMeet"),
             )
             services[service.service_id] = service
 
@@ -189,6 +190,7 @@ class LinkBudgetAnalyzer:
                         status=is_running,
                         requirement=self._qos_for(service_data["serviceType"], requirement),
                         paths=paths,
+                        qos_meet=(service_data.get("actual") or {}).get("qosMeet"),
                     )
                     with self.services_lock:
                         self.services[service_id] = service

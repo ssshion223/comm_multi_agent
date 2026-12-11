@@ -11,6 +11,7 @@ class PerceptionWorkflow:
         self.topology_manager = TopologyManager()
         self.link_budget_analyzer = LinkBudgetAnalyzer()
         self.report_event_queue = report_event_queue
+        self._initial_ready = False
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -20,13 +21,20 @@ class PerceptionWorkflow:
             self.topology_manager.load()
             services = self.link_budget_analyzer.load_services()
             self.topology_manager.bind_uav_masters(services)
-            self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
-            self.network_sensor.start_event_poll()
+            self._initial_ready = True
+            # Background reads remain deferred until initial route installation finishes.
             return {"initial_acquired": True, "error": None}
         except Exception:
             logging.exception("Initial perception failed")
             raise RuntimeError("initial perception failed")
         
+    def resume_background(self):
+        """Start background reads only after the initial RESCTL invocation returns."""
+        if self._initial_ready and (not self.network_sensor._thread or not self.network_sensor._thread.is_alive()):
+            self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
+            self.network_sensor.start_event_poll()
+            logging.info("Initial routing finished; background polling resumed (events: 0.2s)")
+
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()

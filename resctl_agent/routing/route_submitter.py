@@ -15,6 +15,7 @@ _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
+    def get_json(self, path: str) -> dict: ...
 
 
 class RouteSubmitter:
@@ -30,10 +31,11 @@ class RouteSubmitter:
         self.result: PlanningResult | None = None
 
     def _submit(self, service: Service, path: CandidatePath,
-               request_id: str | None = None) -> dict:
+               request_id: str | None = None, *, wait: bool = True) -> dict:
         request_id = request_id or f'route-{uuid4().hex}'
         self.request_ids[service.service_id] = request_id
-        time.sleep(0.5)
+        if wait:
+            time.sleep(0.5)
         body = {
             'requestId': request_id,
             'srcNodeId': service.src_node_id,
@@ -62,10 +64,69 @@ class RouteSubmitter:
         _ACCEPTED_PATHS[service.service_id] = tuple(path.link_ids)
         return response
 
+    def _wait_installed(self, service_id, path, receipt):
+        """An accepted POST is not installation confirmation (business code 2003)."""
+        expected_id = (receipt.get('data') or {}).get('pathId')
+        started = time.monotonic()
+        attempts = 0
+        while True:
+            # A single low-frequency query replaces all OPS background queries.
+            time.sleep(1.0)
+            attempts += 1
+            try:
+                response = self.client.get_json(f'/services/{service_id}/path')
+            except HTTPError as error:
+                try:
+                    response = error.response.json() if error.response is not None else {}
+                except ValueError:
+                    response = {}
+            except RequestException as error:
+                response = {}
+                logging.warning('Initial path confirmation query failed for %s: %s', service_id, error)
+            data = response.get('data') or {}
+            if response.get('code') == 0:
+                links = tuple(segment['id'] for segment in data.get('segments', [])
+                              if segment.get('type') == 'link')
+                if (expected_id is None or data.get('pathId') == expected_id) and links == tuple(path.link_ids):
+                    logging.info('Initial path installed: service=%s pathId=%s elapsed=%.3fs',
+                                 service_id, expected_id, time.monotonic() - started)
+                    return True
+                if expected_id is None:
+                    # A POST timeout may leave the server still processing admission.
+                    continue
+                logging.warning('Stopping initial submissions: %s installation ended without '
+                                'the requested path (expected=%s actual=%s links=%s)',
+                                service_id, expected_id, data.get('pathId'), links)
+                return False
+            if response.get('code') == 1003:
+                logging.warning('Stopping initial submissions: service %s disappeared: %s',
+                                service_id, response)
+                return False
+            if attempts == 1 or attempts % 10 == 0:
+                logging.info('Waiting for initial path installation: service=%s pathId=%s '
+                             'elapsed=%.3fs response=%s', service_id, expected_id,
+                             time.monotonic() - started, response)
+
+    @staticmethod
+    def _installation_work(service, path, topology):
+        """Four removals per old/new ground switch, four additions per new switch."""
+        old_nodes = set()
+        for lid in service.paths:
+            link = topology.links.get(lid)
+            if link is not None:
+                old_nodes.update((link.src_node_id, link.dst_node_id))
+        ground = {nid for nid, node in topology.nodes.items() if node.kind == 'ground'}
+        old_switches = old_nodes & ground
+        new_switches = set(path.node_ids) & ground
+        if not service.paths:
+            return 4 * len(new_switches)
+        return 4 * (len(old_switches | new_switches) + len(new_switches))
+
     def _submit_result(self, result: PlanningResult, services: Sequence[Service],
                       request_ids: Mapping[str, str] | None = None,
                       fallback: FallbackPlanningResult | None = None,
-                      paths_snapshot: Mapping[str, Sequence[str]] | None = None) -> dict[str, dict]:
+                      paths_snapshot: Mapping[str, Sequence[str]] | None = None,
+                      initialization: bool = False, topology=None) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
         self.receipts = {}
@@ -81,16 +142,44 @@ class RouteSubmitter:
             if set(routes) - set(by_id):
                 raise ValueError('Planning result references unknown services')
         self.result = result
-        for sid, path in routes.items():
+        ordered_routes = list(routes.items())
+        if initialization:
+            ordered_routes.sort(key=lambda item: (
+                by_id[item[0]].qos_meet is not False,
+                -by_id[item[0]].priority,
+                self._installation_work(by_id[item[0]], item[1], topology),
+                item[0],
+            ))
+        for sid, path in ordered_routes:
             current_path = (paths_snapshot[sid] if paths_snapshot is not None
                             else by_id[sid].paths)
             if (tuple(current_path) == tuple(path.link_ids)
                     or _ACCEPTED_PATHS.get(sid) == tuple(path.link_ids)):
                 continue
             try:
-                self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
+                if initialization:
+                    logging.info('Initial route submission: service=%s priority=%s qosMeet=%s '
+                                 'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
+                                 by_id[sid].qos_meet,
+                                 self._installation_work(by_id[sid], path, topology), path.link_ids)
+                response = self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid),
+                                        wait=not initialization)
+                if initialization and sid in self.receipts:
+                    if not self._wait_installed(sid, path, response):
+                        self.receipts.pop(sid, None)
+                        _ACCEPTED_PATHS.pop(sid, None)
+                        break
             except (RequestException, RuntimeError) as error:
                 logging.warning('Skipping failed route submission for %s: %s', sid, error)
+                if (initialization and isinstance(error, RequestException)
+                        and (not isinstance(error, HTTPError) or error.response is None
+                             or error.response.status_code >= 500)):
+                    # Never issue another POST while the outcome of this POST is unknown.
+                    logging.warning('Confirming initial POST with unknown outcome for %s', sid)
+                    if not self._wait_installed(sid, path, {}):
+                        break
+                    _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                    self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
         return dict(self.receipts)
 
 
@@ -108,7 +197,9 @@ class RouteSubmitter:
             receipts = submitter._submit_result(
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],
-                paths_snapshot=state['service_paths_snapshot'])
+                paths_snapshot=state['service_paths_snapshot'],
+                initialization=state.get('initialization', False),
+                topology=state['network_topo'])
             return {'modified_service_ids': list(receipts),
                     'submission_receipts': receipts,
                     'submission_request_ids': dict(submitter.request_ids)}
