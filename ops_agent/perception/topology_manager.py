@@ -6,7 +6,8 @@ from ..data_class import (
     Link,
     NetworkTopology,
     Cluster,
-    ClusterGraph
+    ClusterGraph,
+    Service,
 )
 from collections import deque
 JSON_DIR = Path(__file__).resolve().parent.parent.parent / "json"
@@ -40,6 +41,7 @@ class TopologyManager:
             nodes[node_id] = Node(
                 node_id=node_id,
                 kind=node_type,
+                master_link_id=None,
                 online=item["status"] == "online"
             )
         links: dict[str, Link] = {}
@@ -69,6 +71,29 @@ class TopologyManager:
             adjacency[link.src_node_id].setdefault(link.dst_node_id, set()).add(link_id)
             adjacency[link.dst_node_id].setdefault(link.src_node_id, set()).add(link_id)
         return NetworkTopology(nodes, links, adjacency)
+
+    def bind_uav_masters(
+        self,
+        services: dict[str, Service],
+        service_ids: list[str] | None = None,
+    ):
+        """Bind each UAV to the ground link used by its service path."""
+        for service_id in service_ids if service_ids is not None else services:
+            service = services.get(service_id)
+            if service is None:
+                continue
+            for link_id in service.paths:
+                link = self.topology.links.get(link_id)
+                if link is None:
+                    continue
+                src_node = self.topology.nodes.get(link.src_node_id)
+                dst_node = self.topology.nodes.get(link.dst_node_id)
+                if src_node is None or dst_node is None:
+                    continue
+                if src_node.kind == "uav" and dst_node.kind == "ground":
+                    src_node.master_link_id = link_id
+                elif src_node.kind == "ground" and dst_node.kind == "uav":
+                    dst_node.master_link_id = link_id
 
     def _build_cluster_graph(self):
         all_gnd_ids: set[str] = set()

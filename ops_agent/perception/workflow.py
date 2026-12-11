@@ -18,7 +18,8 @@ class PerceptionWorkflow:
             if acquired is False:
                 raise RuntimeError("initial acquisition failed")
             self.topology_manager.load()
-            self.link_budget_analyzer.load_services()
+            services = self.link_budget_analyzer.load_services()
+            self.topology_manager.bind_uav_masters(services)
             self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
             self.network_sensor.start_event_poll()
             return {"initial_acquired": True, "error": None}
@@ -40,7 +41,15 @@ class PerceptionWorkflow:
             if report_events:
                 self.report_event_queue.put(report_events)
             self.topology_manager.topo_event_update(events)
-            self.link_budget_analyzer.service_event_update(events, self.network_sensor.client)
+            updated_service_ids = self.link_budget_analyzer.service_event_update(
+                events,
+                self.network_sensor.client,
+            )
+            if updated_service_ids:
+                self.topology_manager.bind_uav_masters(
+                    self.link_budget_analyzer.services_snapshot(),
+                    service_ids=updated_service_ids,
+                )
             return {"sync_net_state": True, "error": None}
         except Exception:
             raise RuntimeError("sync net state failed")

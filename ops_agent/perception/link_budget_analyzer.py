@@ -134,6 +134,7 @@ class LinkBudgetAnalyzer:
         self._qos_thread.start()
 
     def service_event_update(self, event_list: list[dict], client):
+        updated_service_ids: list[str] = []
         for event in event_list:
             event_type = event["type"]
             if event_type != "service_state_changed":
@@ -158,6 +159,7 @@ class LinkBudgetAnalyzer:
                     ]
                     with self.services_lock:
                         self.services[service_id].paths = paths
+                    updated_service_ids.append(service_id)
             else:
                 if is_running:
                     service_res = client.get_json(
@@ -193,6 +195,8 @@ class LinkBudgetAnalyzer:
                         if not self._complete_qos(requirement):
                             self._missing_qos.add(service_id)
                     self.start_qos_retry(client)
+                    updated_service_ids.append(service_id)
+        return updated_service_ids
 
     @staticmethod
     def _service_directed_hops(

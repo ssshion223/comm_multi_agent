@@ -5,6 +5,7 @@ from typing import Literal, TypedDict
 class Node:
     node_id: str
     kind: Literal["uav", "ground"]
+    master_link_id: str | None
     online: bool
 
 @dataclass
