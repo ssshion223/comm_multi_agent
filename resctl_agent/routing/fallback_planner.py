@@ -1,4 +1,6 @@
 """Independent static-QoS fallback node. No imports from other compute nodes."""
+import logging
+from .access import endpoint_access
 from itertools import product
 from math import prod
 from time import perf_counter
@@ -77,7 +79,14 @@ class FallbackPlanner:
                 sid = candidate.service.service_id
                 normal[sid] = candidate.paths
         provisional = {}
+        skipped = {}
         for sid in pending:
+            try:
+                endpoint_access(topology, services[sid])
+            except ValueError as error:
+                skipped[sid] = str(error)
+                logging.warning('Skipping routing for %s: %s', sid, error)
+                continue
             seeds = normal.get(sid, ())
             started = perf_counter()
             search = searches[sid] = FallbackFinder(topology, services[sid], seeds,
@@ -95,8 +104,13 @@ class FallbackPlanner:
                     search.advance(budgets[sid], stop_after_first=True)
                 timings['static_search'] += (perf_counter() - started) * 1000
                 if not search.found:
-                    raise ValueError(f'no_static_qos_path: {sid}')
+                    skipped[sid] = 'no_static_qos_path with OPS fixed access'
+                    logging.warning('Skipping routing for %s: %s', sid, skipped[sid])
+                    del searches[sid]
+                    continue
             provisional[sid] = min(search.found.values(), key=lambda p: objective({**provisional, sid: p}))
+
+        pending = sorted(provisional)
 
         def retain(cap, incumbent=None):
             started = perf_counter()
@@ -204,7 +218,8 @@ class FallbackPlanner:
                                         tuple(sid for sid in pending if rid in best[sid].resource_ids)))
         result.protection_feasible = not any(c.protected_service_ids for c in result.conflicts)
         result.solver_info = {'method': 'exact_product' if exact else 'multistart_local_search',
-                              'status': 'complete_with_conflicts' if result.conflicts else 'complete',
+                              'status': 'partial_skipped' if skipped else ('complete_with_conflicts' if result.conflicts else 'complete'),
+                              'skipped_services': skipped,
                               'search_complete': complete, 'optimal_within_candidate_set': exact,
                               'global_optimal': complete and exact, 'combinations': combinations,
                               'static_candidate_counts': {sid: len(s.found) for sid, s in searches.items()},
