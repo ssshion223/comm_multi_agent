@@ -15,6 +15,7 @@ class Node:
     node_id: str
     kind: str
     online: bool
+    master_link_id: str | None = None
 
 @dataclass
 class Link:

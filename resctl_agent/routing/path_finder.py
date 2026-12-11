@@ -1,5 +1,7 @@
 """Hierarchical simple-path label traversal with monotone QoS pruning."""
 import math
+import logging
+from .access import endpoint_access, allowed_link
 from ..data_class import ClusterGraph, NetworkTopology, QoS
 from ..data_class import CandidatePath, CandidateResult, Service, RoutingState
 
@@ -92,18 +94,27 @@ class PathFinder:
         for node in (service.src_node_id, service.dst_node_id):
             if not t.nodes[node].online:
                 return CandidateResult(service, [])
+        try:
+            (src_gnd, src_link), (dst_gnd, dst_link) = endpoint_access(t, service)
+        except ValueError as error:
+            logging.warning("Skipping routing for %s: %s", service.service_id, error)
+            return CandidateResult(service, [])
         found = {}
         backbone = self._backbone_edges()
-        for src_cluster in sorted(self._memberships(service.src_node_id)):
-            for dst_cluster in sorted(self._memberships(service.dst_node_id)):
+        for src_cluster in sorted(self._memberships(src_gnd)):
+            for dst_cluster in sorted(self._memberships(dst_gnd)):
                 if src_cluster == dst_cluster:
-                    stages = [(service.dst_node_id, self._local_edges(src_cluster))]
+                    stages = [(dst_gnd, self._local_edges(src_cluster))]
                 else:
                     stages = [
                         (self.clusters.clusters[src_cluster].gateway_node, self._local_edges(src_cluster)),
                         (self.clusters.clusters[dst_cluster].gateway_node, backbone),
-                        (service.dst_node_id, self._local_edges(dst_cluster)),
+                        (dst_gnd, self._local_edges(dst_cluster)),
                     ]
+                if src_link:
+                    stages.insert(0, (src_gnd, {service.src_node_id: {src_gnd: {src_link}}}))
+                if dst_link:
+                    stages.append((service.dst_node_id, {dst_gnd: {service.dst_node_id: {dst_link}}}))
                 # Label includes visited nodes: prevents cycles across stage boundaries too.
                 stack = [(0, (service.src_node_id,), (), QoS(0, 0, math.inf, 0, 0))]
                 while stack:
@@ -124,7 +135,8 @@ class PathFinder:
                             continue
                         for lid in sorted(ids):
                             edge = t.links[lid]
-                            if not edge.up or {edge.src_node_id, edge.dst_node_id} != {current, neighbor}:
+                            if (not allowed_link(t, service, lid) or not edge.up
+                                    or {edge.src_node_id, edge.dst_node_id} != {current, neighbor}):
                                 continue
                             extended = self._extend(q, t.directed_qos(lid, current, neighbor, self.link_res))
                             if self._feasible(extended, service.requirement):

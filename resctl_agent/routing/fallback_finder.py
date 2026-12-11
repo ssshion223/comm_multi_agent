@@ -4,6 +4,7 @@ This is a search helper, not a graph node. No dependency on PathFinder.
 Visited sets stay in labels; labels at the same vertex are not blindly merged.
 """
 from heapq import heappop, heappush
+from .access import endpoint_access, allowed_link
 from itertools import count
 from math import hypot, inf, log1p
 
@@ -31,8 +32,9 @@ class FallbackFinder:
             for lid, link in topology.links.items() for d in ('pos', 'neg')}
         protected_load, extra_load = protected_load or {}, extra_load or {}
         demand = service.requirement.bandwidth_bps
+        self.access = endpoint_access(topology, service)
         for lid, link in topology.links.items():
-            if (not link.up or link.link_qos.bandwidth_bps < demand
+            if (not allowed_link(topology, service, lid) or not link.up or link.link_qos.bandwidth_bps < demand
                     or not topology.nodes[link.src_node_id].online
                     or not topology.nodes[link.dst_node_id].online):
                 continue
@@ -88,14 +90,19 @@ class FallbackFinder:
                 b = graph.clusters[other].gateway_node
                 raw_backbone.setdefault(a, {}).setdefault(b, set()).update(lids)
         backbone = self._filtered(raw_backbone, backbone=True)
-        for src in memberships(self.service.src_node_id):
-            for dst in memberships(self.service.dst_node_id):
+        (src_gnd, src_link), (dst_gnd, dst_link) = self.access
+        for src in memberships(src_gnd):
+            for dst in memberships(dst_gnd):
                 if src == dst:
-                    stages = [(self.service.dst_node_id, local[src])]
+                    stages = [(dst_gnd, local[src])]
                 else:
                     stages = [(graph.clusters[src].gateway_node, local[src]),
                               (graph.clusters[dst].gateway_node, backbone),
-                              (self.service.dst_node_id, local[dst])]
+                              (dst_gnd, local[dst])]
+                if src_link:
+                    stages.insert(0, (src_gnd, {self.service.src_node_id: {src_gnd: {src_link}}}))
+                if dst_link:
+                    stages.append((self.service.dst_node_id, {dst_gnd: {self.service.dst_node_id: {dst_link}}}))
                 self._add_plan(stages, 'cluster')
 
     def _distances(self, edges, target):
@@ -167,7 +174,13 @@ class FallbackFinder:
                 break
             if not self._heap:
                 self._full_started = True
-                self._add_plan([(self.service.dst_node_id, self._adj)], 'full_graph')
+                (src_gnd, src_link), (dst_gnd, dst_link) = self.access
+                stages = [(dst_gnd, self._adj)]
+                if src_link:
+                    stages.insert(0, (src_gnd, {self.service.src_node_id: {src_gnd: {src_link}}}))
+                if dst_link:
+                    stages.append((self.service.dst_node_id, {dst_gnd: {self.service.dst_node_id: {dst_link}}}))
+                self._add_plan(stages, 'full_graph')
                 if not self._heap:
                     break
             _, index, phase, nodes, links, resources, q, pcost, ocost = heappop(self._heap)
