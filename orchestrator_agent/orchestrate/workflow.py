@@ -76,7 +76,9 @@ class OrchestrateWorkflow:
                              payload["code"], len(payload["assigned_services"]))
                 return {"assigned_services": payload["assigned_services"],
                         "submission_interrupted": True, "error": None}
-            if response.get("status") == "success":
+            # A superseded batch still reports installed services. The scheduler
+            # will sync OPS next, without restarting initial acquisition.
+            if response.get("status") in ("success", "interrupted"):
                 return {
                     "assigned_services": response["payload"]["assigned_services"],
                     "error": None
@@ -156,9 +158,6 @@ class OrchestrateWorkflow:
         })
         if result.get("submission_interrupted") or not result.get("report_job_submitted"):
             raise InitializationError("initialization workflow did not complete")
-        response = await self.ops_client.call({"type": "OPS_RESUME_BACKGROUND", "payload": {}})
-        if not response or response.get("status") != "success":
-            raise InitializationError("Ops background polling did not resume")
         return result
 
     async def event_update(self):

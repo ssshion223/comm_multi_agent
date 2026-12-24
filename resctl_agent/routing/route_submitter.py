@@ -9,7 +9,7 @@ from requests.exceptions import HTTPError, RequestException
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
 
-# Only the latest accepted path per service is retained (A -> B -> A is allowed).
+# Only cache paths after installation has been confirmed.
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 _DYNAMIC_CONFIRM_TIMEOUT = 120.0
 
@@ -63,15 +63,17 @@ class RouteSubmitter:
         if response['code'] != 0 or response['data']['result'] != 'accepted':
             raise RuntimeError(f'Path submission failed for {service.service_id}: {response}')
         self.receipts[service.service_id] = response
-        _ACCEPTED_PATHS[service.service_id] = tuple(path.link_ids)
         return response
 
-    def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False, *, timeout=None):
+    def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False, *,
+                        timeout=None, should_interrupt=lambda: False):
         """An accepted POST is not installation confirmation (business code 2003)."""
         expected_id = (receipt.get('data') or {}).get('pathId')
         started = time.monotonic()
         attempts = 0
         while not should_stop():
+            if timeout is None and should_interrupt():
+                timeout = _DYNAMIC_CONFIRM_TIMEOUT
             if timeout is not None and time.monotonic() - started >= timeout:
                 logging.warning('Stopping route batch: installation unconfirmed after %.1fs for %s',
                                 timeout, service_id)
@@ -138,7 +140,7 @@ class RouteSubmitter:
                       fallback: FallbackPlanningResult | None = None,
                       paths_snapshot: Mapping[str, Sequence[str]] | None = None,
                       initialization: bool = False, topology=None,
-                      should_stop=lambda: False) -> dict[str, dict]:
+                      should_stop=lambda: False, should_interrupt=lambda: False) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
         self.receipts = {}
@@ -165,12 +167,30 @@ class RouteSubmitter:
                 item[0],
             ))
         for sid, path in ordered_routes:
-            if should_stop():
+            if should_stop() or should_interrupt():
                 break
             current_path = (paths_snapshot[sid] if paths_snapshot is not None
                             else by_id[sid].paths)
-            if (tuple(current_path) == tuple(path.link_ids)
-                    or _ACCEPTED_PATHS.get(sid) == tuple(path.link_ids)):
+            try:
+                cached = _ACCEPTED_PATHS.get(sid)
+                if paths_snapshot is not None and cached and cached != tuple(current_path):
+                    # The OPS snapshot may precede our last POST, or a system
+                    # reroute may have superseded it. Verify only on conflict.
+                    check = self.client.get_json(f'/services/{sid}/path')
+                    if check.get('code') in (2001, 2002):
+                        self.submission_stop_code = check['code']
+                        break
+                    if check.get('code') != 0:
+                        continue
+                    current_path = tuple(seg['id'] for seg in check['data']['segments']
+                                         if seg['type'] == 'link')
+                    if cached != current_path:
+                        _ACCEPTED_PATHS.pop(sid, None)
+                if tuple(current_path) == tuple(path.link_ids) or (
+                        paths_snapshot is None and cached == tuple(path.link_ids)):
+                    continue
+            except (RequestException, KeyError, TypeError, ValueError) as error:
+                logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                 continue
             try:
                 if initialization:
@@ -178,7 +198,7 @@ class RouteSubmitter:
                                  'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
                                  by_id[sid].qos_meet,
                                  self._installation_work(by_id[sid], path, topology), path.link_ids)
-                if should_stop():
+                if should_stop() or should_interrupt():
                     break
                 response = self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
                 code = response.get('code')
@@ -191,11 +211,13 @@ class RouteSubmitter:
                     self.submission_stop_code = code
                     break
                 if sid in self.receipts:
-                    if not self._wait_installed(sid, path, response, should_stop, timeout=confirm_timeout):
+                    if not self._wait_installed(sid, path, response, should_stop,
+                                                timeout=confirm_timeout, should_interrupt=should_interrupt):
                         if not initialization or (self.submission_stop_code is None and not should_stop()):
                             self.receipts.pop(sid, None)
                             _ACCEPTED_PATHS.pop(sid, None)
                         break
+                    _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
             except (RequestException, RuntimeError) as error:
                 logging.warning('Route submission error for %s: %s', sid, error)
                 if (isinstance(error, RequestException)
@@ -203,7 +225,8 @@ class RouteSubmitter:
                              or error.response.status_code >= 500)):
                     # Never issue another POST while the outcome of this POST is unknown.
                     logging.warning('Confirming POST with unknown outcome for %s', sid)
-                    if not self._wait_installed(sid, path, {}, should_stop, timeout=confirm_timeout):
+                    if not self._wait_installed(sid, path, {}, should_stop,
+                                                timeout=confirm_timeout, should_interrupt=should_interrupt):
                         break
                     _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
                     self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
@@ -211,7 +234,8 @@ class RouteSubmitter:
 
 
     @classmethod
-    def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False) -> dict:
+    def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
+            should_interrupt=lambda: False) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -226,7 +250,7 @@ class RouteSubmitter:
                 fallback=state['fallback_result'],
                 paths_snapshot=state['service_paths_snapshot'],
                 initialization=state.get('initialization', False),
-                topology=state['network_topo'], should_stop=should_stop)
+                topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt)
             return {'modified_service_ids': list(receipts),
                     'submission_stop_code': submitter.submission_stop_code,
                     'submission_receipts': receipts,

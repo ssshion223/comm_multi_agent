@@ -6,9 +6,19 @@ from config.configuration import ops_url as OPS_URL, resctl_url as RESCTL_URL
 async def main():
     orchestrator_agent = OrchestratorAgent(ops_url=OPS_URL, resctl_url=RESCTL_URL)
     await orchestrator_agent.client_connect()
-    await orchestrator_agent.network_initialize()
     server = create_orchestrator_server(orchestrator_agent=orchestrator_agent)
-    await server.run_async()
+    # Accept OPS notifications while the first routing batch is still running.
+    worker = asyncio.create_task(orchestrator_agent.run_plans())
+    listener = asyncio.create_task(server.run_async())
+    try:
+        await asyncio.wait((listener, worker), return_when=asyncio.FIRST_COMPLETED)
+        if worker.done():
+            worker.result()  # Propagate startup failures to the agent supervisor.
+        await listener
+    finally:
+        worker.cancel()
+        listener.cancel()
+        await asyncio.gather(worker, listener, return_exceptions=True)
 
 
 if __name__ == "__main__":

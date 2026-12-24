@@ -28,6 +28,9 @@ class OpsAgent:
     async def start(self):
         loop = asyncio.get_running_loop()
         self.event_available = asyncio.Event()
+        self.perception_workflow.link_budget_analyzer.on_qos_changed = (
+            lambda: loop.call_soon_threadsafe(self._signal_events, True)
+        )
         if os.getenv("AGENT_CONTROL_SOCKET"):
             self.perception_workflow.network_sensor.on_simulation_ended = (
                 lambda: loop.call_soon_threadsafe(self._signal_simulation_ended)

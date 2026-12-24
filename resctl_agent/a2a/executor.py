@@ -11,11 +11,21 @@ class ResctlAgentExecutor(BaseAgentExecutor):
         super().__init__()
         self.resctl_agent = resctl_agent
         self.active = set()
+        self.batch = None
+        self.pending_interrupt = None
 
     async def dispatch(self, request: dict) -> dict:
         try:
             if isinstance(request, dict) and request.get("type") == "AGENT_GENERATION":
                 return generation_status()
+            if request.get("type") == "INTERRUPT_PLAN":
+                batch = request["payload"]["batch"]
+                if batch and batch == self.batch:
+                    self.resctl_agent.routing_workflow.interrupt.set()
+                else:
+                    # The small interrupt message can arrive before the snapshot.
+                    self.pending_interrupt = batch
+                return {"status": "accept"}
             if isinstance(request, dict) and request.get("type") == "RESTART_AGENT":
                 value = switch_id(request)
                 if generation_status()["payload"]["generation"] == value:
@@ -36,7 +46,16 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                     or self.resctl_agent.routing_workflow.stopping.is_set()):
                 return {"status": "batch_stopped", "payload": {"assigned_services": [], "code": None},
                         "error": None}
+            if self.active:
+                raise RuntimeError("A routing batch is still running")
+            batch = payload.get("batch")
+            if batch and batch == self.pending_interrupt:
+                self.pending_interrupt = None
+                return {"status": "interrupted", "payload": {"assigned_services": []}}
             data = decode_input(payload["opsSnapshot"])
+            self.batch = batch
+            interrupt = self.resctl_agent.routing_workflow.interrupt
+            interrupt.clear()
             data["initialization"] = payload.get("initialization") is True
             task = asyncio.create_task(self.resctl_agent.start_async(data))
             self.active.add(task)
@@ -47,7 +66,7 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 return {"status": "batch_stopped", "payload": {
                     "assigned_services": list(result["modified_service_ids"]), "code": code,
                 }, "error": None}
-            return {"status": "success", "payload": {
+            return {"status": "interrupted" if interrupt.is_set() else "success", "payload": {
                 "assigned_services": list(result["modified_service_ids"]),
             }, "error": None}
         except Exception as error:

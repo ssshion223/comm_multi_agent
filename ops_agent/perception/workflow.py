@@ -1,3 +1,4 @@
+import asyncio
 from .network_sensor import NetworkSensor
 import logging
 from .topology_manager import TopologyManager
@@ -12,6 +13,7 @@ class PerceptionWorkflow:
         self.link_budget_analyzer = LinkBudgetAnalyzer()
         self.report_event_queue = report_event_queue
         self._initial_ready = False
+        self._sync_lock = asyncio.Lock()
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -22,18 +24,19 @@ class PerceptionWorkflow:
             services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True
-            # Background reads remain deferred until initial route installation finishes.
+            self.resume_background()
             return {"initial_acquired": True, "error": None}
         except Exception:
+            self._initial_ready = False
             logging.exception("Initial perception failed")
             raise RuntimeError("initial perception failed")
         
     def resume_background(self):
-        """Start background reads only after the initial RESCTL invocation returns."""
+        """Start both readers as soon as the initial service data is available."""
         if self._initial_ready and (not self.network_sensor._thread or not self.network_sensor._thread.is_alive()):
             self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
             self.network_sensor.start_event_poll()
-            logging.info("Initial routing finished; background polling resumed (events: 0.2s)")
+            logging.info("OPS data loaded; QoS retry and event polling started")
 
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
@@ -64,7 +67,7 @@ class PerceptionWorkflow:
 
     def _link_resource_assessment(self, state: PerceptionGraphState):
         try:
-            self.link_budget_analyzer.link_budget_compute(self.topology_manager.topology)
+            self._test_services = self.link_budget_analyzer.link_budget_compute(self.topology_manager.topology)
             return {"link_assessment": True, "error": None}
         except Exception:
             raise RuntimeError("link assessment failed")
@@ -73,13 +76,11 @@ class PerceptionWorkflow:
         try:
             # Keep all services internally for background bandwidth accounting;
             # only test services are candidates for downstream route planning.
-            services = self.link_budget_analyzer.services_snapshot()
             snapshot = OpsSnapshot(
                 link_res=dict(self.link_budget_analyzer.residual_bw),
                 network_topo=self.topology_manager.topology,
                 clusters_graph=self.topology_manager.cluster_graph,
-                services={sid: service for sid, service in services.items()
-                          if service.category == "test"}
+                services=self._test_services
             )
             return {
                 "snapshot": snapshot,
@@ -117,10 +118,11 @@ class PerceptionWorkflow:
 
     async def perception_initialize(self):
         try:
-            return await self.graph.ainvoke({
-                "initial_acquired": False,
-                "error": None
-            })
+            async with self._sync_lock:
+                return await self.graph.ainvoke({
+                    "initial_acquired": self._initial_ready,
+                    "error": None
+                })
         except Exception as error:
             return {
                 "snapshot": None,
@@ -128,10 +130,11 @@ class PerceptionWorkflow:
             }
     async def perception_sync_net_state(self):
         try:
-            return await self.graph.ainvoke({
-                "initial_acquired": True,
-                "error": None
-            })
+            async with self._sync_lock:
+                return await self.graph.ainvoke({
+                    "initial_acquired": True,
+                    "error": None
+                })
         except Exception as error:
             return {
                 "snapshot": None,

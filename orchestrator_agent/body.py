@@ -16,6 +16,7 @@ class OrchestratorAgent:
             ops_client=self.ops_client, resctl_client=self.resctl_client
         )
         self.event_lock = asyncio.Lock()
+        self.replan = self.orchestrate_workflow.resctl_dispatcher.replan
         self.switch_task = None
         self.switch_id = None
         self.orchestrate_workflow.is_switching = lambda: self.switch_id is not None
@@ -34,7 +35,7 @@ class OrchestratorAgent:
                 await asyncio.sleep(0.5)
 
     async def network_initialize(self):
-        while True:
+        while self.switch_id is None:
             try:
                 return (
                     await self.orchestrate_workflow
@@ -45,9 +46,24 @@ class OrchestratorAgent:
                 await asyncio.sleep(1)
 
     async def event_handle(self):
+        # Acknowledge without waiting for the running graph or its submission lock.
+        self.replan.set()
+
+    async def run_plans(self):
         async with self.event_lock:
-            if self.switch_id is None:
-                await self.orchestrate_workflow.event_update()
+            await self.network_initialize()
+        while self.switch_id is None:
+            await self.replan.wait()
+            async with self.event_lock:
+                if self.switch_id is not None:
+                    return
+                self.replan.clear()
+                try:
+                    await self.orchestrate_workflow.event_update()
+                except Exception:
+                    logging.exception("Event planning failed, retrying with a fresh snapshot")
+                    self.replan.set()
+                    await asyncio.sleep(1)
 
     def simulation_ended(self, request):
         value = switch_id(request)

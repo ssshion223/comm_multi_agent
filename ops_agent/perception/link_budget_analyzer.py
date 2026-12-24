@@ -36,6 +36,7 @@ class LinkBudgetAnalyzer:
         self._missing_qos = set()
         self._qos_stop = Event()
         self._qos_thread = None
+        self.on_qos_changed = None
         self.services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
@@ -144,10 +145,11 @@ class LinkBudgetAnalyzer:
         def retry():
             while not self._qos_stop.is_set():
                 with self.services_lock:
-                    pending = list(self._missing_qos)
+                    pending = sorted(self._missing_qos, key=lambda sid: not sid.startswith("TSV"))
                     if not pending:
                         self._qos_thread = None
                         return
+                changed = False
                 for service_id in pending:
                     if self._qos_stop.is_set():
                         return
@@ -162,10 +164,14 @@ class LinkBudgetAnalyzer:
                         with self.services_lock:
                             service = self.services.get(service_id)
                             if service is not None:
+                                if service.status and service.requirement != qos:
+                                    changed = True
                                 service.requirement = qos
                                 self._missing_qos.discard(service_id)
                     except Exception:
                         logging.warning("QoS retry failed for %s", service_id, exc_info=True)
+                if changed and self.on_qos_changed:
+                    self.on_qos_changed()
                 self._qos_stop.wait(1)
         self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
         self._qos_thread.start()
@@ -298,6 +304,8 @@ class LinkBudgetAnalyzer:
                 residual_bw[edge] -= service.requirement.bandwidth_bps
 
         self.residual_bw = residual_bw
+        # Use the same QoS snapshot for resource accounting and test routing.
+        return {sid: svc for sid, svc in services.items() if svc.category == "test"}
 
     # def compute_affected_services(
     #         self,

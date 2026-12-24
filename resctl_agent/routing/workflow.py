@@ -14,6 +14,7 @@ class RoutingWorkflow:
     def __init__(self, client: JsonTransport | None = None):
         self.client = client
         self.stopping = Event()
+        self.interrupt = Event()
         self.graph = self._build_graph()
 
     def _path_finder(self, state: RoutingGraphState) -> dict:
@@ -28,7 +29,7 @@ class RoutingWorkflow:
         return FallbackPlanner().plan(state)
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
-        return RouteSubmitter.run(state, self.client, self.stopping.is_set)
+        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set)
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
         if state["planning_result"].rejected:
