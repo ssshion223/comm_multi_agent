@@ -76,7 +76,7 @@ class RouteSubmitter:
                 logging.warning('Stopping route batch: installation unconfirmed after %.1fs for %s',
                                 timeout, service_id)
                 return False
-            time.sleep(1.0)
+            time.sleep(0.1)
             if should_stop():
                 break
             attempts += 1
