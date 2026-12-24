@@ -34,7 +34,10 @@ class FallbackPlanner:
                 protected_load[rid] = protected_load.get(rid, 0) + service.requirement.bandwidth_bps
                 protected_users.setdefault(rid, set()).add(sid)
 
-        pending = sorted(services.keys() - protected.keys())
+        pending = sorted(
+            sid for sid, service in services.items()
+            if service.status and sid not in protected
+        )
         result = FallbackPlanningResult()
         if not pending:
             result.solver_info = {'method': 'skipped_all_protected', 'status': 'complete',

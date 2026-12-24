@@ -85,9 +85,10 @@ class PathFinder:
         return result
 
     def compute(self, state: RoutingState) -> dict:
-        """LangGraph node: generate candidates for every test, regardless of status."""
+        """LangGraph node: generate candidates only for running test services."""
         return {'candidates': [self._compute_service(state['services'][sid])
-                               for sid in sorted(state['services'])]}
+                               for sid in sorted(state['services'])
+                               if state['services'][sid].status]}
 
     def _compute_service(self, service: Service) -> CandidateResult:
         t = self.topology
