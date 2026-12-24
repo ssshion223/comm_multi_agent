@@ -1,4 +1,5 @@
 from a2a_utility import BaseAgentExecutor
+from a2a_utility.process_lifecycle import generation_status, request_restart, switch_id
 from ..body import OpsAgent
 from .serializer import serialize
 from ..data_class import OpsReportJob
@@ -9,6 +10,12 @@ class OpsAgentExecutor(BaseAgentExecutor):
         self.ops_agent = ops_agent
 
     async def dispatch(self, request: dict) -> dict:
+        if request.get("type") == "AGENT_GENERATION":
+            return generation_status()
+        if request.get("type") == "RESTART_AGENT":
+            value = switch_id(request)
+            await request_restart(value)
+            return {"status": "accept"}
         if request.get("type") == "OPS_RESUME_BACKGROUND":
             self.ops_agent.perception_workflow.resume_background()
             return {"status": "success", "payload": {}, "error": None}

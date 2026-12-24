@@ -20,6 +20,7 @@ class OrchestrateGraphState(TypedDict):
     ops_snapshot: dict | None
     assigned_services: list[str] | None
     report_job_submitted: bool
+    submission_interrupted: bool
     error: str | None
 
 @dataclass

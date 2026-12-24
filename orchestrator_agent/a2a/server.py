@@ -1,9 +1,12 @@
+import os
+
 from a2a.types import AgentSkill
+from config.configuration import orchestrator_url
 
 from a2a_utility import create_agent_card, create_agent_server
 from .executor import create_orchestrator_agent_executor
 from ..body import OrchestratorAgent
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
 DEFAULT_PORT = 9002
 
 def create_orchestrator_server(
@@ -16,7 +19,7 @@ def create_orchestrator_server(
         description=(
             "coordinates network perception, resource-control"
         ),
-        url=f"http://{host}:{port}/",
+        url=orchestrator_url.rstrip("/") + "/" if host == "0.0.0.0" else f"http://{host}:{port}/",
         skills=[
             AgentSkill(
                 id="network_operations_orchestration",

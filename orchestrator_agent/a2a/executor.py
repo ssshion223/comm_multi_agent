@@ -7,6 +7,8 @@ class OrchestratorAgentExecutor(BaseAgentExecutor):
 
     async def dispatch(self, request):
         message_type = request["type"]
+        if message_type == "SIMULATION_ENDED":
+            return self.orchestrator_agent.simulation_ended(request)
         if message_type == "EVENT_AVAILABLE":
             await self.orchestrator_agent.event_handle()
             return {

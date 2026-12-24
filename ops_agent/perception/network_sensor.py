@@ -4,6 +4,7 @@ import queue
 from http_utility import SimClient
 from pathlib import Path
 from threading import Thread
+from requests.exceptions import HTTPError
 # from ..data_class import Event, QoS, Service
 class NetworkSensor:
     def __init__(self):
@@ -13,6 +14,7 @@ class NetworkSensor:
         self._cursor = 0
         self.event_queue = queue.Queue()
         self._notifier = None
+        self.on_simulation_ended = None
 
     def bind_notifier(self, notifier):
         self._notifier = notifier
@@ -61,12 +63,26 @@ class NetworkSensor:
         self._thread.start()
 
     def __run_event_loop(self):
+        consecutive_stops = 0
         while True:
             try:
-                response = self.client.get_json(
-                    path="/events",
-                    params={"sinceTsUs": self._cursor, "limit": 1000}
-                )["data"]
+                try:
+                    reply = self.client.get_json(
+                        path="/events",
+                        params={"sinceTsUs": self._cursor, "limit": 1000}
+                    )
+                except HTTPError as error:
+                    if error.response is None:
+                        raise
+                    reply = error.response.json()
+                consecutive_stops = consecutive_stops + 1 if reply["code"] == 2001 else 0
+                if consecutive_stops >= 3 and self.on_simulation_ended is not None:
+                    self.on_simulation_ended()
+                    return
+                if reply["code"] != 0:
+                    time.sleep(0.2)
+                    continue
+                response = reply["data"]
                 events = response["events"]
                 if events:
                     self.event_queue.put(events)
@@ -79,8 +95,8 @@ class NetworkSensor:
                     )
                     self._notifier(needs_orchestrator)
                 self._cursor = int(response["nextSinceTsUs"])
-            except:
-                pass
+            except Exception:
+                consecutive_stops = 0
             time.sleep(0.2)
     def drain_events(self) -> list[dict]:
         events: list[dict] = []

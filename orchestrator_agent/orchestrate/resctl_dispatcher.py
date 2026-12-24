@@ -1,3 +1,5 @@
+import os
+
 from a2a_utility import AgentClient
 from .state import OrchestrateGraphState
 
@@ -14,5 +16,6 @@ class ResctlDispatcher:
         return await self.resctl_client.call({
             "type": "PLAN_PATH",
             "payload": {"opsSnapshot": state.get("ops_snapshot"),
-                        "initialization": state.get("initialization", False)}
+                        "initialization": state.get("initialization", False),
+                        "generation": os.getenv("AGENT_GENERATION", "")}
         }, timeout=86400 if state.get("initialization") else 120)

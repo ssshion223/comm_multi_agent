@@ -3,6 +3,8 @@ from .state import OrchestrateGraphState, Decision
 
 class Supervisor:
     def decide(self, state: OrchestrateGraphState) -> Decision:
+        if state.get("submission_interrupted"):
+            return Decision(next_action="end")
         if state.get("error") is not None:
             return Decision(next_action="recovery")
         if not state.get("ops_initialized", False):

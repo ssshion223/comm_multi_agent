@@ -1,5 +1,6 @@
 import json
 
+from config.configuration import llm_model
 from llm import create_llm_client
 from .state import OrchestrateGraphState, Decision
 
@@ -7,7 +8,7 @@ from .state import OrchestrateGraphState, Decision
 class RecoveryPlanner:
     def __init__(self):
         self.llm_client = create_llm_client()
-        self.model = "local"
+        self.model = llm_model
 
     async def decide(self, state: OrchestrateGraphState) -> Decision:
         response = await self.llm_client.chat.completions.create(
