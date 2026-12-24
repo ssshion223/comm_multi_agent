@@ -11,6 +11,7 @@ from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlannin
 
 # Only the latest accepted path per service is retained (A -> B -> A is allowed).
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
+_DYNAMIC_CONFIRM_TIMEOUT = 120.0
 
 
 class JsonTransport(Protocol):
@@ -21,7 +22,7 @@ class JsonTransport(Protocol):
 class RouteSubmitter:
     """Submit routes through a caller transport or the configured simulator.
 
-    Submission failures are logged and skipped; remaining services continue.
+    Stop the batch if installation of an accepted or uncertain POST cannot be confirmed.
     Reuse request_ids explicitly when retrying a submission.
     """
     def __init__(self, client: JsonTransport):
@@ -32,11 +33,9 @@ class RouteSubmitter:
         self.submission_stop_code: int | None = None
 
     def _submit(self, service: Service, path: CandidatePath,
-               request_id: str | None = None, *, wait: bool = True) -> dict:
+               request_id: str | None = None) -> dict:
         request_id = request_id or f'route-{uuid4().hex}'
         self.request_ids[service.service_id] = request_id
-        if wait:
-            time.sleep(0.5)
         body = {
             'requestId': request_id,
             'srcNodeId': service.src_node_id,
@@ -67,13 +66,16 @@ class RouteSubmitter:
         _ACCEPTED_PATHS[service.service_id] = tuple(path.link_ids)
         return response
 
-    def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False):
+    def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False, *, timeout=None):
         """An accepted POST is not installation confirmation (business code 2003)."""
         expected_id = (receipt.get('data') or {}).get('pathId')
         started = time.monotonic()
         attempts = 0
         while not should_stop():
-            # A single low-frequency query replaces all OPS background queries.
+            if timeout is not None and time.monotonic() - started >= timeout:
+                logging.warning('Stopping route batch: installation unconfirmed after %.1fs for %s',
+                                timeout, service_id)
+                return False
             time.sleep(1.0)
             if should_stop():
                 break
@@ -87,7 +89,7 @@ class RouteSubmitter:
                     response = {}
             except RequestException as error:
                 response = {}
-                logging.warning('Initial path confirmation query failed for %s: %s', service_id, error)
+                logging.warning('Path confirmation query failed for %s: %s', service_id, error)
             data = response.get('data') or {}
             if response.get('code') in (2001, 2002):
                 self.submission_stop_code = response['code']
@@ -96,22 +98,22 @@ class RouteSubmitter:
                 links = tuple(segment['id'] for segment in data.get('segments', [])
                               if segment.get('type') == 'link')
                 if (expected_id is None or data.get('pathId') == expected_id) and links == tuple(path.link_ids):
-                    logging.info('Initial path installed: service=%s pathId=%s elapsed=%.3fs',
+                    logging.info('Path installed: service=%s pathId=%s elapsed=%.3fs',
                                  service_id, expected_id, time.monotonic() - started)
                     return True
                 if expected_id is None:
                     # A POST timeout may leave the server still processing admission.
                     continue
-                logging.warning('Stopping initial submissions: %s installation ended without '
+                logging.warning('Stopping submissions: %s installation ended without '
                                 'the requested path (expected=%s actual=%s links=%s)',
                                 service_id, expected_id, data.get('pathId'), links)
                 return False
             if response.get('code') == 1003:
-                logging.warning('Stopping initial submissions: service %s disappeared: %s',
+                logging.warning('Stopping submissions: service %s disappeared: %s',
                                 service_id, response)
                 return False
             if attempts == 1 or attempts % 10 == 0:
-                logging.info('Waiting for initial path installation: service=%s pathId=%s '
+                logging.info('Waiting for path installation: service=%s pathId=%s '
                              'elapsed=%.3fs response=%s', service_id, expected_id,
                              time.monotonic() - started, response)
         return False
@@ -154,6 +156,7 @@ class RouteSubmitter:
                 raise ValueError('Planning result references unknown services')
         self.result = result
         ordered_routes = list(routes.items())
+        confirm_timeout = None if initialization else _DYNAMIC_CONFIRM_TIMEOUT
         if initialization:
             ordered_routes.sort(key=lambda item: (
                 by_id[item[0]].qos_meet is not False,
@@ -175,32 +178,32 @@ class RouteSubmitter:
                                  'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
                                  by_id[sid].qos_meet,
                                  self._installation_work(by_id[sid], path, topology), path.link_ids)
-                if not initialization:
-                    time.sleep(0.5)
                 if should_stop():
                     break
-                response = self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid),
-                                        wait=False)
+                response = self._submit(by_id[sid], path, request_id=(request_ids or {}).get(sid))
                 code = response.get('code')
                 if code == 2003:
+                    if not initialization:
+                        logging.warning('Stopping dynamic batch: path already changing for %s', sid)
+                        break
                     continue
                 if code in (2001, 2002):
                     self.submission_stop_code = code
                     break
-                if initialization and sid in self.receipts:
-                    if not self._wait_installed(sid, path, response, should_stop):
-                        if self.submission_stop_code is None and not should_stop():
+                if sid in self.receipts:
+                    if not self._wait_installed(sid, path, response, should_stop, timeout=confirm_timeout):
+                        if not initialization or (self.submission_stop_code is None and not should_stop()):
                             self.receipts.pop(sid, None)
                             _ACCEPTED_PATHS.pop(sid, None)
                         break
             except (RequestException, RuntimeError) as error:
-                logging.warning('Skipping failed route submission for %s: %s', sid, error)
-                if (initialization and isinstance(error, RequestException)
+                logging.warning('Route submission error for %s: %s', sid, error)
+                if (isinstance(error, RequestException)
                         and (not isinstance(error, HTTPError) or error.response is None
                              or error.response.status_code >= 500)):
                     # Never issue another POST while the outcome of this POST is unknown.
-                    logging.warning('Confirming initial POST with unknown outcome for %s', sid)
-                    if not self._wait_installed(sid, path, {}, should_stop):
+                    logging.warning('Confirming POST with unknown outcome for %s', sid)
+                    if not self._wait_installed(sid, path, {}, should_stop, timeout=confirm_timeout):
                         break
                     _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
                     self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
