@@ -39,10 +39,38 @@ class LinkBudgetAnalyzer:
         self.services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
-    def load_services(self): 
+        self._budget_paths: dict[str, list[str]] = {}
+
+    @staticmethod
+    def _parallel_defaults(topology: NetworkTopology) -> dict[str, str]:
+        """Mirror netsim resolve_hop once, before events mutate link delays."""
+        priority = {"fiber": 0, "5g": 1, "microwave": 2, "satcom": 3}
+        groups = {}
+        for link in topology.links.values():
+            pair = tuple(sorted((link.src_node_id, link.dst_node_id)))
+            if any(topology.nodes[n].kind != "ground" for n in pair):
+                continue
+            groups.setdefault(pair, []).append(link)
+
+        replacements = {}
+        for group in groups.values():
+            if len(group) < 2 or not all(link.up for link in group):
+                continue
+            def rank(link):
+                return link.link_qos.delay_ms, priority.get(link.link_type.lower(), 9)
+
+            group.sort(key=rank)
+            if rank(group[0]) != rank(group[1]):
+                for link in group[1:]:
+                    replacements[link.link_id] = group[0].link_id
+        return replacements
+
+    def load_services(self, topology: NetworkTopology | None = None):
         with open(SERVICE_PATH, "r", encoding="utf-8") as f:
             service_data = json.load(f)
         services: dict[str, Service] = {}
+        defaults = self._parallel_defaults(topology) if topology else {}
+        budget_paths = {}
         for item in service_data.values():
             if item.get("code") != 0:
                 raise ValueError(f"Invalid service response: {item.get('code')} {item.get('msg')}")
@@ -74,9 +102,17 @@ class LinkBudgetAnalyzer:
                 qos_meet=(item.get("actual") or {}).get("qosMeet"),
             )
             services[service.service_id] = service
+            # P00000 is the simulator's initial path marker. Keep reported paths intact.
+            if (category == "background" and service.status and service_path
+                    and service_path.get("pathId") == "P00000"
+                    and service_path.get("source", "system") == "system"
+                    and any(lid in defaults for lid in paths)):
+                budget_paths[service_id] = [defaults.get(lid, lid) for lid in paths]
 
         with self.services_lock:
             self.services = services
+            self._budget_paths = budget_paths
+        logging.info("Initial background paths adjusted for bandwidth accounting: %d", len(budget_paths))
         return self.services
 
     @staticmethod
@@ -160,6 +196,7 @@ class LinkBudgetAnalyzer:
                     ]
                     with self.services_lock:
                         self.services[service_id].paths = paths
+                        self._budget_paths.pop(service_id, None)
                     updated_service_ids.append(service_id)
             else:
                 if is_running:
@@ -246,7 +283,12 @@ class LinkBudgetAnalyzer:
             residual_bw[f"pos-{link_id}"] = capacity
             residual_bw[f"neg-{link_id}"] = capacity
 
-        for service in self.services_snapshot().values():
+        with self.services_lock:
+            services = self.services_snapshot()
+            for sid, path in self._budget_paths.items():
+                services[sid].paths = path
+
+        for service in services.values():
             if not service.status:
                 continue
             if service.category != "background":

@@ -19,7 +19,7 @@ class PerceptionWorkflow:
             if acquired is False:
                 raise RuntimeError("initial acquisition failed")
             self.topology_manager.load()
-            services = self.link_budget_analyzer.load_services()
+            services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True
             # Background reads remain deferred until initial route installation finishes.
