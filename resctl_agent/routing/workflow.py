@@ -58,7 +58,6 @@ class RoutingWorkflow:
 
     def _initial_state(self, data: RoutingState) -> RoutingGraphState:
         state = RoutingGraphState(
-            initialization=data.get("initialization", False),
             network_topo=data["network_topo"],
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],

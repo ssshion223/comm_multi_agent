@@ -56,7 +56,6 @@ class ResctlAgentExecutor(BaseAgentExecutor):
             self.batch = batch
             interrupt = self.resctl_agent.routing_workflow.interrupt
             interrupt.clear()
-            data["initialization"] = payload.get("initialization") is True
             task = asyncio.create_task(self.resctl_agent.start_async(data))
             self.active.add(task)
             task.add_done_callback(self.active.discard)

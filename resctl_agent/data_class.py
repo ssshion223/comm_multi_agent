@@ -147,7 +147,6 @@ class FallbackPlanningResult:
 
 class RoutingState(RoutingInput, total=False):
     """HTTP boundary supplies typed objects; nodes return replacement field updates."""
-    initialization: bool
     candidates: list[CandidateResult]
     planning_result: PlanningResult
     fallback_result: FallbackPlanningResult

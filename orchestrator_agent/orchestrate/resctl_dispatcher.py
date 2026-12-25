@@ -35,10 +35,9 @@ class ResctlDispatcher:
                 await asyncio.gather(wake, plan, return_exceptions=True)
 
     async def _send_plan_path_cmd(self, state, batch):
-        # Both modes now wait for each installation before the next POST.
+        # Resctl waits for each installation before the next POST.
         return await self.resctl_client.call({
             "type": "PLAN_PATH",
             "payload": {"opsSnapshot": state.get("ops_snapshot"), "batch": batch,
-                        "initialization": state.get("initialization", False),
                         "generation": os.getenv("AGENT_GENERATION", "")}
         }, timeout=86400)
