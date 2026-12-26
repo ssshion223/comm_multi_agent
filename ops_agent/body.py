@@ -87,7 +87,7 @@ class OpsAgent:
                         "payload": {},
                     })
                 else:
-                    await self.perception_workflow.perception_sync_net_state()
+                    await self.perception_workflow.perception_sync_net_state(background=True)
             except Exception:
                 logging.exception(
                     "Failed to process available events"

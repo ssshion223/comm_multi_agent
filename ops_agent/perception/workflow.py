@@ -14,6 +14,8 @@ class PerceptionWorkflow:
         self.report_event_queue = report_event_queue
         self._initial_ready = False
         self._sync_lock = asyncio.Lock()
+        # A background sync can drain a link event before the planning sync.
+        self._pending_links: set[str] = set()
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -41,6 +43,10 @@ class PerceptionWorkflow:
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()
+            self._pending_links.update(
+                event["payload"]["linkId"] for event in events
+                if event["type"] == "link_state_changed"
+            )
             report_events = [
                 event
                 for event in events
@@ -80,7 +86,8 @@ class PerceptionWorkflow:
                 link_res=dict(self.link_budget_analyzer.residual_bw),
                 network_topo=self.topology_manager.topology,
                 clusters_graph=self.topology_manager.cluster_graph,
-                services=self._test_services
+                services=self._test_services,
+                affected_link_list=sorted(self._pending_links),
             )
             return {
                 "snapshot": snapshot,
@@ -117,26 +124,24 @@ class PerceptionWorkflow:
         return "route_initial"
 
     async def perception_initialize(self):
+        return await self._run_perception(initialize=True)
+
+    async def perception_sync_net_state(self, *, background=False):
+        return await self._run_perception(initialize=False, background=background)
+
+    async def _run_perception(self, *, initialize, background=False):
         try:
             async with self._sync_lock:
-                return await self.graph.ainvoke({
-                    "initial_acquired": self._initial_ready,
+                result = await self.graph.ainvoke({
+                    "initial_acquired": self._initial_ready if initialize else True,
                     "error": None
                 })
+                if not background and result.get("snapshot") and not result.get("error"):
+                    self._pending_links.clear()
+                return result
         except Exception as error:
+            action = "initial perception" if initialize else "sync net state"
             return {
                 "snapshot": None,
-                "error": f"initial perception failed: {error}"
-            }
-    async def perception_sync_net_state(self):
-        try:
-            async with self._sync_lock:
-                return await self.graph.ainvoke({
-                    "initial_acquired": True,
-                    "error": None
-                })
-        except Exception as error:
-            return {
-                "snapshot": None,
-                "error": f"sync net state failed: {error}"
+                "error": f"{action} failed: {error}"
             }

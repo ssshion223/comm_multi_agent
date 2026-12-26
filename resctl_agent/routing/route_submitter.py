@@ -138,7 +138,7 @@ class RouteSubmitter:
                       request_ids: Mapping[str, str] | None = None,
                       fallback: FallbackPlanningResult | None = None,
                       paths_snapshot: Mapping[str, Sequence[str]] | None = None,
-                      *, topology,
+                      *, topology, affected_link_list: Sequence[str] = (),
                       should_stop=lambda: False, should_interrupt=lambda: False) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
@@ -165,8 +165,23 @@ class RouteSubmitter:
             item[0],
         ))
         pending = deque((sid, path, None) for sid, path in ordered_routes)
+        # Promote only first attempts whose pre-plan path used an event link.
+        # Removing one entry at a time preserves the order of all other routes.
+        affected = set(affected_link_list)
+        related = deque()
+        if affected:
+            for entry in pending:
+                sid = entry[0]
+                previous = paths_snapshot[sid] if paths_snapshot is not None else by_id[sid].paths
+                if not affected.isdisjoint(previous):
+                    related.append(entry)
         while pending:
-            sid, path, retry_at = pending.popleft()
+            if related:
+                entry = related.popleft()
+                pending.remove(entry)
+                sid, path, retry_at = entry
+            else:
+                sid, path, retry_at = pending.popleft()
             if should_stop() or should_interrupt():
                 break
             if retry_at is not None:
@@ -207,6 +222,8 @@ class RouteSubmitter:
                 request_id = None if retry_at is not None else (request_ids or {}).get(sid)
                 response = self._submit(by_id[sid], path, request_id=request_id)
                 code = response.get('code')
+                if code == 0:
+                    related.clear()
                 if code == 2003:
                     logging.warning('Skipping %s: path already changing', sid)
                     continue
@@ -258,6 +275,7 @@ class RouteSubmitter:
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],
                 paths_snapshot=state['service_paths_snapshot'],
+                affected_link_list=state.get('affected_link_list', ()),
                 topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt)
             return {'modified_service_ids': list(receipts),
                     'submission_stop_code': submitter.submission_stop_code,

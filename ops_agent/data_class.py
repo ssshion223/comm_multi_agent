@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
 @dataclass
@@ -79,6 +79,7 @@ class OpsSnapshot:
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
     services: dict[str, Service]
+    affected_link_list: list[str] = field(default_factory=list)
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):
