@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import uuid4
 import logging
 import time
-from requests.exceptions import HTTPError, RequestException
+from requests.exceptions import HTTPError, RequestException, Timeout
 
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
@@ -14,11 +14,13 @@ from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlannin
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 _CONFIRM_TIMEOUT = 120.0
 _RETRY_DELAY = 1.0
+_PROBE_TIMEOUT = 0.2
+_PROBE_MAX_WAIT = 10.0
 
 
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
-    def get_json(self, path: str) -> dict: ...
+    def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
 
 
 class RouteSubmitter:
@@ -33,6 +35,29 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
         self.submission_stop_code: int | None = None
+
+    def _probe_before_post(self, sid, should_stop, should_interrupt):
+        """Wait for two fast reads. Only cancellation can veto a POST."""
+        deadline = time.monotonic() + _PROBE_MAX_WAIT
+        fast = 0
+        while fast < 2:
+            if should_stop() or should_interrupt():
+                return False
+            start = time.monotonic()
+            remaining = deadline - start
+            if remaining <= 0:
+                break
+            try:
+                self.client.get_json(f'/services/{sid}/path',
+                                     timeout=min(_PROBE_TIMEOUT, remaining))
+            except Timeout:
+                fast = 0
+                continue
+            except (RequestException, ValueError):
+                # A failed probe says nothing about the outcome of a POST.
+                break
+            fast = fast + 1 if time.monotonic() - start < _PROBE_TIMEOUT else 0
+        return True
 
     def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
@@ -176,7 +201,8 @@ class RouteSubmitter:
                 if not affected.isdisjoint(previous):
                     related.append(entry)
         while pending:
-            if related:
+            event_priority = bool(related)
+            if event_priority:
                 entry = related.popleft()
                 pending.remove(entry)
                 sid, path, retry_at = entry
@@ -213,6 +239,8 @@ class RouteSubmitter:
             except (RequestException, KeyError, TypeError, ValueError) as error:
                 logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                 continue
+            if not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
+                break
             try:
                 if should_stop() or should_interrupt():
                     break
