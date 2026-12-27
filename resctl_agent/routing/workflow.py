@@ -62,7 +62,6 @@ class RoutingWorkflow:
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],
             services=data["services"],
-            affected_link_list=data.get("affected_link_list", []),
             service_paths_snapshot={sid: list(service.paths)
                                     for sid, service in data["services"].items()},
         )

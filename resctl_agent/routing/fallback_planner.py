@@ -8,6 +8,7 @@ from time import perf_counter
 from ..data_class import (FallbackPlanningResult,
                          ResourceConflict, RoutingState)
 from .fallback_finder import FallbackFinder
+from .quality import Quality
 
 
 class FallbackPlanner:
@@ -63,6 +64,7 @@ class FallbackPlanner:
                     loads[rid] = loads.get(rid, 0) + services[sid].requirement.bandwidth_bps
             return loads
 
+        quality = Quality(state)
         def objective(chosen):
             loads = loads_of(chosen)
             overload = {rid: max(0, protected_load.get(rid, 0) + loads.get(rid, 0) - residual[rid])
@@ -71,6 +73,9 @@ class FallbackPlanner:
                                      for rid, value in overload.items() if value > 0))
             return (sum(services[sid].priority for sid in affected), len(affected),
                     sum(value for rid, value in overload.items() if rid in protected_users),
+                    sum(quality.cost(sid, p, {k: loads[k] + protected_load.get(k,0)
+                                              for k in p.resource_ids})
+                        for sid,p in chosen.items()),
                     sum(overload.values()), sum(p.resource_cost for p in chosen.values()),
                     tuple((sid, p.link_ids) for sid, p in sorted(chosen.items())))
 
@@ -111,6 +116,11 @@ class FallbackPlanner:
                     logging.warning('Skipping routing for %s: %s', sid, skipped[sid])
                     del searches[sid]
                     continue
+            # Also find alternatives when the first legal route only hurts
+            # fallback traffic. Bound optional exploration by expanded labels.
+            limit = min(budgets[sid], search.expanded + 500)
+            while len(search.found) < 8 and search.stack and search.expanded < limit:
+                search.advance(limit, stop_after_first=True)
             provisional[sid] = min(search.found.values(), key=lambda p: objective({**provisional, sid: p}))
 
         pending = sorted(provisional)
@@ -131,7 +141,7 @@ class FallbackPlanner:
             started = perf_counter()
             combinations = prod(len(paths) for paths in candidates.values())
             rounds = 0
-            if combinations <= options['max_combinations']:
+            if combinations <= min(500, options['max_combinations']):
                 chosen_best = incumbent
                 best_key = objective(incumbent) if incumbent is not None else None
                 exact = True

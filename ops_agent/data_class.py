@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 @dataclass
@@ -62,6 +62,10 @@ class Service:
     requirement: QoS
     paths: list[str]
     qos_meet: bool | None = None
+    path_penalties: dict[str, float] | None = None
+    path_history: dict[str, dict[str, float]] | None = None
+    stable_path: bool = False
+    cooldown: bool = False
 
 @dataclass
 class Event:
@@ -79,7 +83,6 @@ class OpsSnapshot:
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
     services: dict[str, Service]
-    affected_link_list: list[str] = field(default_factory=list)
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):

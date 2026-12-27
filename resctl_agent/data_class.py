@@ -77,6 +77,10 @@ class Service:
     requirement: QoS
     paths: list[str]
     qos_meet: bool | None = None
+    path_penalties: dict[str, float] | None = None
+    path_history: dict[str, dict[str, float]] | None = None
+    stable_path: bool = False
+    cooldown: bool = False
 
 class RoutingInput(TypedDict):
     # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.
@@ -154,7 +158,6 @@ class RoutingState(RoutingInput, total=False):
     fallback_options: dict[str, int]
 
     service_paths_snapshot: dict[str, list[str]]
-    affected_link_list: list[str]
     modified_service_ids: list[str]
     submission_stop_code: int | None
     submission_receipts: dict[str, dict]

@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import uuid4
 import logging
 import time
-from requests.exceptions import HTTPError, RequestException, Timeout
+from requests.exceptions import HTTPError, RequestException
 
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
@@ -14,13 +14,11 @@ from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlannin
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 _CONFIRM_TIMEOUT = 120.0
 _RETRY_DELAY = 1.0
-_PROBE_TIMEOUT = 0.2
-_PROBE_MAX_WAIT = 10.0
 
 
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
-    def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
+    def get_json(self, path: str) -> dict: ...
 
 
 class RouteSubmitter:
@@ -35,29 +33,6 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
         self.submission_stop_code: int | None = None
-
-    def _probe_before_post(self, sid, should_stop, should_interrupt):
-        """Wait for two fast reads. Only cancellation can veto a POST."""
-        deadline = time.monotonic() + _PROBE_MAX_WAIT
-        fast = 0
-        while fast < 2:
-            if should_stop() or should_interrupt():
-                return False
-            start = time.monotonic()
-            remaining = deadline - start
-            if remaining <= 0:
-                break
-            try:
-                self.client.get_json(f'/services/{sid}/path',
-                                     timeout=min(_PROBE_TIMEOUT, remaining))
-            except Timeout:
-                fast = 0
-                continue
-            except (RequestException, ValueError):
-                # A failed probe says nothing about the outcome of a POST.
-                break
-            fast = fast + 1 if time.monotonic() - start < _PROBE_TIMEOUT else 0
-        return True
 
     def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
@@ -163,7 +138,7 @@ class RouteSubmitter:
                       request_ids: Mapping[str, str] | None = None,
                       fallback: FallbackPlanningResult | None = None,
                       paths_snapshot: Mapping[str, Sequence[str]] | None = None,
-                      *, topology, affected_link_list: Sequence[str] = (),
+                      *, topology,
                       should_stop=lambda: False, should_interrupt=lambda: False) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
@@ -190,24 +165,8 @@ class RouteSubmitter:
             item[0],
         ))
         pending = deque((sid, path, None) for sid, path in ordered_routes)
-        # Promote only first attempts whose pre-plan path used an event link.
-        # Removing one entry at a time preserves the order of all other routes.
-        affected = set(affected_link_list)
-        related = deque()
-        if affected:
-            for entry in pending:
-                sid = entry[0]
-                previous = paths_snapshot[sid] if paths_snapshot is not None else by_id[sid].paths
-                if not affected.isdisjoint(previous):
-                    related.append(entry)
         while pending:
-            event_priority = bool(related)
-            if event_priority:
-                entry = related.popleft()
-                pending.remove(entry)
-                sid, path, retry_at = entry
-            else:
-                sid, path, retry_at = pending.popleft()
+            sid, path, retry_at = pending.popleft()
             if should_stop() or should_interrupt():
                 break
             if retry_at is not None:
@@ -239,8 +198,6 @@ class RouteSubmitter:
             except (RequestException, KeyError, TypeError, ValueError) as error:
                 logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                 continue
-            if not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
-                break
             try:
                 if should_stop() or should_interrupt():
                     break
@@ -250,8 +207,6 @@ class RouteSubmitter:
                 request_id = None if retry_at is not None else (request_ids or {}).get(sid)
                 response = self._submit(by_id[sid], path, request_id=request_id)
                 code = response.get('code')
-                if code == 0:
-                    related.clear()
                 if code == 2003:
                     logging.warning('Skipping %s: path already changing', sid)
                     continue
@@ -303,7 +258,6 @@ class RouteSubmitter:
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],
                 paths_snapshot=state['service_paths_snapshot'],
-                affected_link_list=state.get('affected_link_list', ()),
                 topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt)
             return {'modified_service_ids': list(receipts),
                     'submission_stop_code': submitter.submission_stop_code,

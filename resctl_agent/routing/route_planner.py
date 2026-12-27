@@ -3,6 +3,7 @@
 Link bandwidth is the residual capacity available before this planning batch.
 """
 from itertools import combinations
+from .quality import Quality
 from math import fsum, prod
 
 from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
@@ -18,6 +19,8 @@ class RoutePlanner:
         """LangGraph node: no candidate generation or fallback calls."""
         candidates = state['candidates']
         result = self._plan(candidates)
+        result.accepted, result.link_load_bps, stats = Quality(state).refine(result.accepted, candidates)
+        result.solver_info.update(stats)
         return {'planning_result': result, 'all_routes': dict(result.accepted),
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
 

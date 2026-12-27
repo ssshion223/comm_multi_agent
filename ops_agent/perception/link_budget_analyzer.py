@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from threading import RLock, Event, Thread
 from copy import deepcopy
+from .feedback import ReceiverFeedback
 
 from ..data_class import QoS, Service, NetworkTopology
 
@@ -37,6 +38,8 @@ class LinkBudgetAnalyzer:
         self._qos_stop = Event()
         self._qos_thread = None
         self.on_qos_changed = None
+        self.feedback = ReceiverFeedback()
+        self._monitor = None
         self.services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
@@ -112,6 +115,7 @@ class LinkBudgetAnalyzer:
 
         with self.services_lock:
             self.services = services
+            self.feedback = ReceiverFeedback()
             self._budget_paths = budget_paths
         logging.info("Initial background paths adjusted for bandwidth accounting: %d", len(budget_paths))
         return self.services
@@ -136,6 +140,10 @@ class LinkBudgetAnalyzer:
     def start_qos_retry(self, client):
         with self.services_lock:
             self._start_qos_retry_locked(client)
+            if self._monitor is None or not self._monitor.is_alive():
+                self._monitor = Thread(target=self.feedback.run, args=(self, client),
+                                       name='receiver_feedback', daemon=True)
+                self._monitor.start()
 
     def _start_qos_retry_locked(self, client):
         if not self._missing_qos or self._qos_stop.is_set():
@@ -201,7 +209,12 @@ class LinkBudgetAnalyzer:
                         if segment["type"] == "link"
                     ]
                     with self.services_lock:
-                        self.services[service_id].paths = paths
+                        service = self.services[service_id]
+                        if service.paths != paths:
+                            service.cooldown = True
+                            service.stable_path = False
+                            service.qos_meet = None
+                        service.paths = paths
                         self._budget_paths.pop(service_id, None)
                     updated_service_ids.append(service_id)
             else:

@@ -45,8 +45,7 @@ class SimClient:
 
     def get_json(self,
                  path: str,
-                 params: dict | None = None,
-                 *, timeout: float | None = None
+                 params: dict | None = None
                  ):
         self._wait_query_slot()
         url = self._base_url + "/" + path.lstrip("/")
@@ -54,7 +53,7 @@ class SimClient:
         response = session.get(
             url=url,
             params=params,
-            timeout=self._timeout if timeout is None else timeout
+            timeout=self._timeout
         )
         response.raise_for_status()
         return response.json()

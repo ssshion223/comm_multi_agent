@@ -1,4 +1,6 @@
 """Hierarchical simple-path label traversal with monotone QoS pruning."""
+from dataclasses import replace
+from .quality import Quality
 import math
 import logging
 from .access import endpoint_access, allowed_link
@@ -86,9 +88,20 @@ class PathFinder:
 
     def compute(self, state: RoutingState) -> dict:
         """LangGraph node: generate candidates only for running test services."""
-        return {'candidates': [self._compute_service(state['services'][sid])
-                               for sid in sorted(state['services'])
-                               if state['services'][sid].status]}
+        # Static feasibility remains the simulator admission gate. Dynamic
+        # measurements rank feasible paths but never bypass that gate.
+        pressure = Quality(state)
+        candidates = []
+        for sid, service in sorted(state['services'].items()):
+            if not service.status:
+                continue
+            result = self._compute_service(service)
+            result.paths = sorted(
+                (replace(p, score=p.score - pressure.dynamic_score(sid, p))
+                 for p in result.paths),
+                key=lambda p: (-p.score, p.resource_cost, p.link_ids))
+            candidates.append(result)
+        return {'candidates': candidates}
 
     def _compute_service(self, service: Service) -> CandidateResult:
         t = self.topology
