@@ -8,6 +8,7 @@ from time import perf_counter
 from ..data_class import (FallbackPlanningResult,
                          ResourceConflict, RoutingState)
 from .fallback_finder import FallbackFinder
+from .media_quality import media_quality
 
 
 class FallbackPlanner:
@@ -208,6 +209,46 @@ class FallbackPlanner:
                 break
         else:
             stop_reason = 'no_protected_conflict'
+        # Improve one service at a time without growing the joint search product.
+        started = perf_counter()
+        media_deadline = min(deadline, started + 0.010)
+        media_changes = []
+        loads = loads_of(best)
+        for sid in sorted(pending, key=lambda k: -services[k].priority):
+            service = services[sid]
+            if service.service_type == 'data' or perf_counter() >= media_deadline:
+                continue
+            search, old = searches[sid], best[sid]
+            if search.stack and len(search.found) < options['max_candidates']:
+                search.advance(search.expanded + 128, min(media_deadline, perf_counter() + 0.002))
+            demand = service.requirement.bandwidth_bps
+            old_quality = media_quality(service, old)
+            current = tuple(service.paths or ())
+            choice, quality = old, old_quality
+            for path in search.found.values():
+                if perf_counter() >= media_deadline:
+                    break
+                extra = len(path.link_ids) - len(old.link_ids)
+                if extra > 2:
+                    continue
+                score = media_quality(service, path)
+                gain = score - old_quality
+                if score <= quality or (extra > 0 and gain < 0.03):
+                    continue
+                if old.link_ids == current and gain < 0.05:
+                    continue
+                # New resources must have room. Shared hops keep their original load.
+                if any(loads.get(r, 0) + protected_load.get(r, 0) + demand > residual[r]
+                       for r in path.resource_ids if r not in old.resource_ids):
+                    continue
+                choice, quality = path, score
+            if choice is not old:
+                best[sid] = choice
+                loads = loads_of(best)
+                media_changes.append(sid)
+        timings['media_selection'] = (perf_counter() - started) * 1000
+        joint_exact = exact
+        exact = exact and not media_changes
         complete = all(not s.stack and len(s.found) <= len(candidates[sid])
                        for sid, s in searches.items())
         result.routes = best
@@ -220,9 +261,10 @@ class FallbackPlanner:
                                         tuple(sorted(protected_users.get(rid, ()))),
                                         tuple(sid for sid in pending if rid in best[sid].resource_ids)))
         result.protection_feasible = not any(c.protected_service_ids for c in result.conflicts)
-        result.solver_info = {'method': 'exact_product' if exact else 'multistart_local_search',
+        result.solver_info = {'method': 'exact_product' if joint_exact else 'multistart_local_search',
                               'status': 'partial_skipped' if skipped else ('complete_with_conflicts' if result.conflicts else 'complete'),
                               'skipped_services': skipped,
+                              'media_changes': media_changes,
                               'search_complete': complete, 'optimal_within_candidate_set': exact,
                               'global_optimal': complete and exact, 'combinations': combinations,
                               'static_candidate_counts': {sid: len(s.found) for sid, s in searches.items()},
