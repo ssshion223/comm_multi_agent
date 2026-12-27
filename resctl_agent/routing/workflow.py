@@ -2,10 +2,34 @@
 from ..data_class import RoutingState
 from threading import Event
 from .fallback_planner import FallbackPlanner
+from .repair import scope
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
 from .state import RoutingGraphState
 from .route_submitter import JsonTransport, RouteSubmitter
+
+
+class Invalidation:
+    """A batch can finish at most one independent installation after an update."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.changed = frozenset()
+
+    def invalidate(self, objects):
+        self.changed = self.changed.union(objects)
+
+    def set(self):
+        self.invalidate(["*"])
+
+    def is_set(self):
+        return bool(self.changed)
+
+    def blocks(self, sid, path, old):
+        changed = self.changed
+        return ("*" in changed or sid in changed or not changed.isdisjoint(path.link_ids)
+                or not changed.isdisjoint(path.node_ids) or not changed.isdisjoint(old))
 
 
 class RoutingWorkflow:
@@ -14,7 +38,7 @@ class RoutingWorkflow:
     def __init__(self, client: JsonTransport | None = None):
         self.client = client
         self.stopping = Event()
-        self.interrupt = Event()
+        self.interrupt = Invalidation()
         self.graph = self._build_graph()
 
     def _path_finder(self, state: RoutingGraphState) -> dict:
@@ -29,9 +53,14 @@ class RoutingWorkflow:
         return FallbackPlanner().plan(state)
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
-        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set)
+        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
+                                  blocks=self.interrupt.blocks)
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
+        # A relaxed fallback on a partial view could overload an unrelated
+        # service. Leave those conflicts to the full follow-up pass.
+        if state.get("impacts"):
+            return "done"
         if state["planning_result"].rejected:
             return "fallback"
         return "done"
@@ -57,7 +86,9 @@ class RoutingWorkflow:
         return builder.compile()
 
     def _initial_state(self, data: RoutingState) -> RoutingGraphState:
+        data = scope(data)
         state = RoutingGraphState(
+            impacts=data.get("impacts") or {},
             network_topo=data["network_topo"],
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],

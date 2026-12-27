@@ -103,6 +103,25 @@ class Quality:
                     # The exact-route sample includes queueing on common hops.
                     # Do not reward an unobserved parallel path for that alone.
                     switch += 1.6
+        # Use measured deficits only for this exact, ordered path. Avoid
+        # confusing application goodput with the physical link rate.
+        hist = (s.path_history or {}).get("/".join(path.link_ids), {})
+        confidence = hist.get("confidence", 0.)
+        measured = 0.
+        for metric, limit in [("avgDelayMs", r.delay_ms + 1), ("jitterMs", r.jitter_ms),
+                              ("packetLossRate", r.packet_loss_rate)]:
+            if metric in hist:
+                measured += min(1., max(0., hist[metric] / max(limit, 1e-9) - 1))
+        if "effBwBps" in hist and s.qos_meet is False:
+            measured += max(0., 1 - hist["effBwBps"] / max(1., r.bandwidth_bps))
+        # Retain the incumbent for noisy isolated samples. Prefer headroom on
+        # video loss and voice jitter when alternative routes are comparable.
+        if failed:
+            risk += .55 * confidence * min(2., measured)
+        if s.service_type == "video":
+            risk += .25 * q.packet_loss_rate / max(r.packet_loss_rate, 1e-9)
+        elif s.service_type == "voice":
+            risk += .22 * q.jitter_ms / max(r.jitter_ms, .01)
         return s.priority * (risk + .5*static + .012*len(stress) + .48*failed + switch
                              + .35*self.dynamic_score(sid, path, loads))
 
@@ -114,8 +133,13 @@ class Quality:
         for sid,p in chosen.items():
             for key in p.resource_ids:
                 loads[key] += demand[sid]
-        def score(routes, load):
-            return fsum(self.cost(sid, p, load) for sid,p in routes.items())
+        # Only co-users of edges whose directional load changes can change
+        # their cost. Keep the exact same whole-network objective.
+        users = defaultdict(set)
+        for sid, path in chosen.items():
+            for key in path.resource_ids:
+                users[key].add(sid)
+        costs = {sid: self.cost(sid, p, loads) for sid, p in chosen.items()}
         def feasible(sid,p,base):
             return all(base.get(k,0) + demand[sid] <= self.residual[k] for k in p.resource_ids)
         def rank(sid,p,base):
@@ -124,7 +148,7 @@ class Quality:
                 trial[k] = trial.get(k,0) + demand[sid]
             return self.cost(sid,p,trial), p.link_ids
         options = {c.service.service_id:c.paths for c in candidates}
-        before = best = score(chosen, loads)
+        before = best = fsum(costs.values())
         order = sorted(chosen, key=lambda k:(-self.services[k].priority, -demand[k], k))
         moves = 0
         for _ in range(4):
@@ -145,8 +169,20 @@ class Quality:
                     trial = dict(base)
                     for k in p.resource_ids:
                         trial[k] = trial.get(k,0) + demand[sid]
-                    value = score({**chosen, sid:p}, trial)
+                    prev_keys = set(chosen[sid].resource_ids)
+                    new_keys = set(p.resource_ids)
+                    changed_users = {sid}
+                    for k in prev_keys ^ new_keys:
+                        changed_users.update(users[k])
+                    revised = {s: self.cost(s, p if s == sid else chosen[s], trial)
+                               for s in changed_users}
+                    value = fsum(revised.get(s, costs[s]) for s in chosen)
                     if value + 1e-7 < best:
+                        for k in prev_keys - new_keys:
+                            users[k].remove(sid)
+                        for k in new_keys - prev_keys:
+                            users[k].add(sid)
+                        costs.update(revised)
                         best, chosen[sid], loads = value, p, trial
                         changed = True
                 moves += chosen[sid] != old

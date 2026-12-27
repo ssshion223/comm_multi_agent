@@ -10,7 +10,7 @@ class OrchestratorAgentExecutor(BaseAgentExecutor):
         if message_type == "SIMULATION_ENDED":
             return self.orchestrator_agent.simulation_ended(request)
         if message_type == "EVENT_AVAILABLE":
-            await self.orchestrator_agent.event_handle()
+            await self.orchestrator_agent.event_handle((request.get("payload") or {}).get("urgent", True))
             return {
                 "status": "accept"
             }

@@ -20,11 +20,12 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 return generation_status()
             if request.get("type") == "INTERRUPT_PLAN":
                 batch = request["payload"]["batch"]
+                changed = request["payload"].get("changed") or ["*"]
                 if batch and batch == self.batch:
-                    self.resctl_agent.routing_workflow.interrupt.set()
+                    self.resctl_agent.routing_workflow.interrupt.invalidate(changed)
                 else:
-                    # The small interrupt message can arrive before the snapshot.
-                    self.pending_interrupt = batch
+                    # Each message contains the cumulative change set.
+                    self.pending_interrupt = (batch, changed)
                 return {"status": "accept"}
             if isinstance(request, dict) and request.get("type") == "RESTART_AGENT":
                 value = switch_id(request)
@@ -49,13 +50,16 @@ class ResctlAgentExecutor(BaseAgentExecutor):
             if self.active:
                 raise RuntimeError("A routing batch is still running")
             batch = payload.get("batch")
-            if batch and batch == self.pending_interrupt:
+            changes = set(payload.get("changed") or ())
+            if self.pending_interrupt and self.pending_interrupt[0] == batch:
+                changes.update(self.pending_interrupt[1])
                 self.pending_interrupt = None
-                return {"status": "interrupted", "payload": {"assigned_services": []}}
             data = decode_input(payload["opsSnapshot"])
             self.batch = batch
             interrupt = self.resctl_agent.routing_workflow.interrupt
             interrupt.clear()
+            if changes:
+                interrupt.invalidate(changes)
             task = asyncio.create_task(self.resctl_agent.start_async(data))
             self.active.add(task)
             task.add_done_callback(self.active.discard)

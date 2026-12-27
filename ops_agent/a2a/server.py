@@ -11,7 +11,7 @@ from ..body import OpsAgent
 from .executor import create_ops_agent_executor
 
 DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
-DEFAULT_PORT = 9001
+DEFAULT_PORT = int(os.getenv("OPS_PORT", "9001"))
 
 def create_ops_server(
         ops_agent: OpsAgent, 

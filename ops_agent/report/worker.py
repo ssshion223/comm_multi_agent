@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import queue
 from .workflow import ReportWorkflow
 class ReportWorker:
@@ -16,6 +17,8 @@ class ReportWorker:
 
             try:
                 await self.report_workflow.run(job)
+            except Exception:
+                logging.exception("Background report failed; routing is independent")
 
             finally:
                 self.job_queue.task_done()

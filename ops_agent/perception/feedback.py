@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import logging
 import time
 
-SAMPLE_PERIOD = 15
+SAMPLE_PERIOD = 12
 COOLDOWN = 75
 REPLAN_GAP = 45
 
@@ -16,6 +16,7 @@ class History:
     failures: int = 0
     samples: int = 0
     attempts: int = 0
+    retry_after: float = 0.
     successes: int = 0
     next_probe: float = 0.
     severity: float = 0
@@ -45,6 +46,7 @@ def severity(actual, req):
 class ReceiverFeedback:
     def __init__(self):
         self.records = {}
+        self.mismatches = {}
         self.last_trigger = -1e9
 
     def observe(self, svc, data, now):
@@ -63,24 +65,26 @@ class ReceiverFeedback:
             return False
         h.stamp = stamp
         if links != h.path:
-            if h.path and h.failures >= 3:
+            if h.path and h.failures >= 2:
                 h.attempts += 1
+                h.retry_after = now + 180
             h.path, h.since = links, now
             h.successes = 0
+            h.next_probe = 0.
             h.failures = h.samples = 0
             h.severity = 0
         h.samples += 1
         h.severity = .6 * h.severity + .4 * level
         h.failures = h.failures + 1 if level else 0
         h.successes = 0 if level else h.successes+1
-        if h.successes >= 3:
+        if h.successes >= 3 or now >= h.retry_after:
             h.attempts = 0
         svc.qos_meet = not level
         key = '/'.join(links)
         # End-to-end observations belong to this exact ordered route.
         actual = data.get('actual') or {}
         entry = h.metrics.setdefault(key, {})
-        for name in ('avgDelayMs', 'packetLossRate', 'effBwBps'):
+        for name in ('avgDelayMs', 'packetLossRate', 'effBwBps', 'jitterMs'):
             if actual.get(name) is not None:
                 value = max(0., float(actual[name]))
                 entry[name] = .65 * entry.get(name, value) + .35 * value
@@ -89,7 +93,7 @@ class ReceiverFeedback:
         h.metrics = {k:x for k,x in h.metrics.items() if now-x['seen'] < 240}
         svc.path_history = {k:dict(x, confidence=min(1., x['samples']/3) *
                                  (1-(now-x['seen'])/240)) for k,x in h.metrics.items()}
-        if h.failures >= 3:
+        if h.failures >= 3 or (h.failures >= 2 and h.severity >= .60):
             h.failed[key] = (now, h.severity)
         elif not level:
             h.failed.pop(key, None)
@@ -97,7 +101,12 @@ class ReceiverFeedback:
         svc.path_penalties = {k:v * (1 - (now-t)/240) for k,(t,v) in h.failed.items()}
         svc.stable_path = h.samples >= 2 and not h.failures and h.severity < .2
         svc.cooldown = now - h.since < COOLDOWN or h.attempts >= 2
-        if svc.cooldown or h.failures < 3 or now < h.next_probe:
+        # Severe measured outage on a new route should not wait 75 seconds.
+        # Require two distinct samples and keep the per-path retry ceiling.
+        urgent = h.failures >= 2 and h.severity >= .60 and h.attempts < 2
+        if urgent:
+            svc.cooldown = False
+        if svc.cooldown or (not urgent and h.failures < 3) or now < h.next_probe:
             return False
         return True
 
@@ -119,15 +128,28 @@ class ReceiverFeedback:
                 with analyzer.services_lock:
                     svc = analyzer.services.get(sid)
                     if svc:
+                        # Recover a lost pathChanged notification after two matching
+                        # live reads. Re-read in the OPS graph before committing it.
+                        remote = tuple(x["id"] for x in (data.get("path") or {}).get("segments", [])
+                                       if x.get("type") == "link")
+                        if data.get("status") == "running" and remote and remote != tuple(svc.paths):
+                            if self.mismatches.get(sid) == remote and getattr(analyzer, "on_path_drift", None):
+                                self.mismatches.pop(sid, None)
+                                analyzer.on_path_drift(sid)
+                            else:
+                                self.mismatches[sid] = remote
+                            continue
+                        self.mismatches.pop(sid, None)
                         if self.observe(svc, data, time.monotonic() if now is None else now):
                             dirty.append(sid)
             except Exception:
                 logging.warning('QoS sample unavailable for %s', sid, exc_info=True)
         clock = time.monotonic() if now is None else now
-        if dirty and clock - self.last_trigger >= REPLAN_GAP:
+        gap = 12 if any(self.records[s].severity >= .60 for s in dirty) else REPLAN_GAP
+        if dirty and clock - self.last_trigger >= gap:
             for sid in dirty:
                 h = self.records[sid]
-                h.next_probe = clock + min(300, 30 * h.failures)
+                h.next_probe = clock + (24 if h.severity >= .60 else min(300, 30 * h.failures))
             self.last_trigger = clock
             return True
         return False

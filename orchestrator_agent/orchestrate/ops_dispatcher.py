@@ -30,6 +30,7 @@ class OpsDispatcher:
         return await self.ops_client.call({
             "type": "OPS_REPORT_CONTEXT",
             "payload": {
+                "ack_seq": state.get("ack_seq"),
                 "assigned_services": state.get("assigned_services")
             }
         })

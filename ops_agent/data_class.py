@@ -83,6 +83,8 @@ class OpsSnapshot:
     network_topo: NetworkTopology
     clusters_graph: ClusterGraph
     services: dict[str, Service]
+    impact_seq: int = 0
+    impacts: dict[str, list[str]] | None = None
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):

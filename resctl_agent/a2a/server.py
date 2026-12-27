@@ -7,7 +7,7 @@ from ..body import ResctlAgent
 from .executor import create_resctl_agent_executor
 
 DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
-DEFAULT_PORT = 9003
+DEFAULT_PORT = int(os.getenv("RESCTL_PORT", "9003"))
 
 
 def create_resctl_server(resctl_agent: ResctlAgent, host=DEFAULT_HOST, port=DEFAULT_PORT):

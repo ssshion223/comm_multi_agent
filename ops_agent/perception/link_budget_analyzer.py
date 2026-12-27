@@ -38,6 +38,7 @@ class LinkBudgetAnalyzer:
         self._qos_stop = Event()
         self._qos_thread = None
         self.on_qos_changed = None
+        self.on_path_drift = None
         self.feedback = ReceiverFeedback()
         self._monitor = None
         self.services: dict[str, Service] = {}
@@ -69,9 +70,10 @@ class LinkBudgetAnalyzer:
                     replacements[link.link_id] = group[0].link_id
         return replacements
 
-    def load_services(self, topology: NetworkTopology | None = None):
-        with open(SERVICE_PATH, "r", encoding="utf-8") as f:
-            service_data = json.load(f)
+    def load_services(self, topology: NetworkTopology | None = None, service_data=None):
+        if service_data is None:
+            with open(SERVICE_PATH, "r", encoding="utf-8") as f:
+                service_data = json.load(f)
         services: dict[str, Service] = {}
         defaults = self._parallel_defaults(topology) if topology else {}
         budget_paths = {}
@@ -86,7 +88,7 @@ class LinkBudgetAnalyzer:
             service_path = item["path"]
             paths = [
                 segment["id"]
-                for segment in service_path["segments"]
+                for segment in (service_path or {}).get("segments", [])
                 if segment["type"] == "link"
             ] if service_path else []
             if service_id.startswith("BGV"):
@@ -132,6 +134,10 @@ class LinkBudgetAnalyzer:
     def _complete_qos(requirement):
         return all(requirement.get(key) is not None for key in
                    ("delayMs", "jitterMs", "bandwidthBps", "ber", "packetLossRate"))
+
+    def running_ids(self):
+        with self.services_lock:
+            return {sid for sid, s in self.services.items() if s.status}
 
     def services_snapshot(self):
         with self.services_lock:
@@ -197,15 +203,16 @@ class LinkBudgetAnalyzer:
             if service_id in self.services:
                 with self.services_lock:
                     service = self.services[service_id]
+                    resumed = is_running and not service.status
                     service.status = is_running
-                if event["payload"]["pathChanged"] is True:
+                if is_running and (event["payload"].get("pathChanged") or resumed or not service.paths):
                     service_res = client.get_json(
                         path=f"/services/{service_id}"
                     )
                     service_path = service_res["data"]["path"]
                     paths = [
                         segment["id"]
-                        for segment in service_path["segments"]
+                        for segment in (service_path or {}).get("segments", [])
                         if segment["type"] == "link"
                     ]
                     with self.services_lock:
@@ -227,7 +234,7 @@ class LinkBudgetAnalyzer:
                     service_path = service_data["path"]
                     paths = [
                         segment["id"]
-                        for segment in service_path["segments"]
+                        for segment in (service_path or {}).get("segments", [])
                         if segment["type"] == "link"
                     ]
 
@@ -310,7 +317,7 @@ class LinkBudgetAnalyzer:
         for service in services.values():
             if not service.status:
                 continue
-            if service.category != "background":
+            if service.category != "background" or not service.paths:
                 continue
 
             for edge in self._service_directed_hops(service, topology):

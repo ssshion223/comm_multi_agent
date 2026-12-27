@@ -26,6 +26,9 @@ class TopologyManager:
             topo_data = json.load(f)
         with open(link_path, "r", encoding="utf-8") as f:
             link_data = json.load(f)
+        self.load_data(topo_data, link_data)
+
+    def load_data(self, topo_data, link_data):
         self.topology = self._build_global_topology(topo_data, link_data)
         self.cluster_graph = self._build_cluster_graph()
         
@@ -70,6 +73,14 @@ class TopologyManager:
         for link_id, link in links.items():
             adjacency[link.src_node_id].setdefault(link.dst_node_id, set()).add(link_id)
             adjacency[link.dst_node_id].setdefault(link.src_node_id, set()).add(link_id)
+        # A newly admitted service may have no initial path. Only infer an
+        # attachment when there is exactly one possible ground link.
+        for nid, node in nodes.items():
+            if node.kind == "uav":
+                access = [lid for dst, ids in adjacency[nid].items()
+                          if nodes[dst].kind == "ground" for lid in ids]
+                if len(access) == 1:
+                    node.master_link_id = access[0]
         return NetworkTopology(nodes, links, adjacency)
 
     def bind_uav_masters(
@@ -198,7 +209,9 @@ class TopologyManager:
             if event_type == "service_state_changed":
                 continue
             if event_type == "link_state_changed":
-                link = self.topology.links[event["payload"]["linkId"]]
+                link = self.topology.links.get(event["payload"]["linkId"])
+                if link is None:
+                    continue
                 if event["payload"]["event"] == "param_change":
                     qos = event["payload"]["params"]
                     link.link_qos.bandwidth_bps = qos["bandwidthBps"]
@@ -213,6 +226,7 @@ class TopologyManager:
             if event_type == "node_state_changed":
                 payload = event["payload"]
                 node_id = payload["nodeId"]
-                self.topology.nodes[node_id].online = payload["state"] == "online"
+                if node_id in self.topology.nodes and "state" in payload:
+                    self.topology.nodes[node_id].online = payload["state"] == "online"
             # if event_type == "service_state_changed":
             #     if event["payload"]["event"] 

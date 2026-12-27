@@ -31,8 +31,9 @@ class OrchestratorAgent:
             try:
                 await client.connect()
                 return
-            except Exception:
-                await asyncio.sleep(0.5)
+            except Exception as error:
+                logging.warning("Agent unavailable at %s (%s)", client.base_url, type(error).__name__)
+                await asyncio.sleep(1)
 
     async def network_initialize(self):
         while self.switch_id is None:
@@ -45,21 +46,32 @@ class OrchestratorAgent:
                 print(f"initialization failed: {error}")
                 await asyncio.sleep(1)
 
-    async def event_handle(self):
+    async def event_handle(self, urgent=True):
         # Acknowledge without waiting for the running graph or its submission lock.
+        if urgent:
+            self.orchestrate_workflow.resctl_dispatcher.invalidate(urgent)
         self.replan.set()
 
     async def run_plans(self):
         async with self.event_lock:
-            await self.network_initialize()
+            initial = await self.network_initialize()
+        # Never interrupt a submission for a timer. An actual event can wake
+        # us immediately, even during the short post-repair settling window.
+        interval = 3.0 if ((initial or {}).get("ops_snapshot") or {}).get("impacts") else 45.0
         while self.switch_id is None:
-            await self.replan.wait()
+            try:
+                await asyncio.wait_for(self.replan.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
             async with self.event_lock:
                 if self.switch_id is not None:
                     return
                 self.replan.clear()
+                self.orchestrate_workflow.resctl_dispatcher.reset_changes()
                 try:
-                    await self.orchestrate_workflow.event_update()
+                    result = await self.orchestrate_workflow.event_update()
+                    focused = (result.get("ops_snapshot") or {}).get("impacts")
+                    interval = 3.0 if focused or result.get("error") else 45.0
                 except Exception:
                     logging.exception("Event planning failed, retrying with a fresh snapshot")
                     self.replan.set()

@@ -16,6 +16,7 @@ class OpsAgent:
         self.orchestrator_client = create_agent_client(self.orchestrator_url)
         self.orchestrator_connected = False
         self.orchestrator_needed = False
+        self.urgent = set()
         self.event_available = None
         self.notifier_task = None
         self.switch_id = None
@@ -31,14 +32,21 @@ class OpsAgent:
         self.perception_workflow.link_budget_analyzer.on_qos_changed = (
             lambda: loop.call_soon_threadsafe(self._signal_events, True)
         )
+        def drift(sid):
+            self.perception_workflow.network_sensor.event_queue.put([{
+                "type": "service_state_changed",
+                "payload": {"serviceId": sid, "status": "running", "pathChanged": True},
+            }])
+            loop.call_soon_threadsafe(self._signal_events, True)
+        self.perception_workflow.link_budget_analyzer.on_path_drift = drift
         if os.getenv("AGENT_CONTROL_SOCKET"):
             self.perception_workflow.network_sensor.on_simulation_ended = (
                 lambda: loop.call_soon_threadsafe(self._signal_simulation_ended)
             )
         self.perception_workflow.network_sensor.bind_notifier(
-            lambda needed: loop.call_soon_threadsafe(
+            lambda needed, urgent=False: loop.call_soon_threadsafe(
                 self._signal_events,
-                needed,
+                needed, urgent,
             )
         )
         self.notifier_task = asyncio.create_task(
@@ -64,6 +72,7 @@ class OpsAgent:
         while True:
             await self.event_available.wait()
             self.event_available.clear()
+            urgent, self.urgent = self.urgent, set()
             needs_orchestrator = self.orchestrator_needed
             self.orchestrator_needed = False
 
@@ -82,18 +91,22 @@ class OpsAgent:
                         if not response or response.get("status") != "accept":
                             raise RuntimeError("Simulation end notification was not acknowledged")
                         continue
-                    await self.orchestrator_client.call({
+                    response = await self.orchestrator_client.call({
                         "type": "EVENT_AVAILABLE",
-                        "payload": {},
+                        "payload": {"urgent": sorted(urgent)},
                     })
+                    if not response or response.get("status") != "accept":
+                        raise RuntimeError("Event not acknowledged")
                 else:
-                    await self.perception_workflow.perception_sync_net_state()
+                    result = await self.perception_workflow.perception_sync_net_state()
+                    if result.get("error"):
+                        self._signal_events(True)
             except Exception:
                 logging.exception(
                     "Failed to process available events"
                 )
                 self.orchestrator_connected = False
-                self._signal_events(needs_orchestrator)
+                self._signal_events(needs_orchestrator, urgent)
                 await asyncio.sleep(1)
 
     def _signal_simulation_ended(self):
@@ -101,7 +114,8 @@ class OpsAgent:
         logging.info("Events returned 2001 three times; switching scenario: %s", self.switch_id)
         self.event_available.set()
 
-    def _signal_events(self, needs_orchestrator: bool):
+    def _signal_events(self, needs_orchestrator: bool, urgent=False):
+        self.urgent.update(urgent or ())
         self.orchestrator_needed = (
             self.orchestrator_needed or needs_orchestrator
         )

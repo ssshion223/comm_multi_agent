@@ -7,7 +7,7 @@ from a2a_utility import create_agent_card, create_agent_server
 from .executor import create_orchestrator_agent_executor
 from ..body import OrchestratorAgent
 DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
-DEFAULT_PORT = 9002
+DEFAULT_PORT = int(os.getenv("ORCHESTRATOR_PORT", "9002"))
 
 def create_orchestrator_server(
         orchestrator_agent: OrchestratorAgent,

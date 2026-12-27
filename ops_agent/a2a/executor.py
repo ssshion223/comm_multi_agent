@@ -26,6 +26,9 @@ class OpsAgentExecutor(BaseAgentExecutor):
         if message_type == "OPS_SYNC_NET_STATE":
             result = await self.ops_agent.perception_sync_net_state()
         if message_type == "OPS_REPORT_CONTEXT":
+            seq = request["payload"].get("ack_seq")
+            if seq is not None:
+                self.ops_agent.perception_workflow.impacts.acknowledge(seq)
             if self.ops_agent.report_event_queue.empty():
                 events = []
             else:
@@ -34,7 +37,8 @@ class OpsAgentExecutor(BaseAgentExecutor):
                 events=events,
                 assigned_services=request["payload"]["assigned_services"]
             )
-            await self.ops_agent.report_job_queue.put(job)
+            if events or job.assigned_services:
+                await self.ops_agent.report_job_queue.put(job)
             return {
                 "status": "success",
                 "payload": {"report_job_submitted": True},

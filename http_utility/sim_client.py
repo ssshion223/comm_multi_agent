@@ -1,4 +1,5 @@
 import requests
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,8 @@ class SimClient:
             max_queries_persec: float = 80
             ):
         self._base_url = base_url.rstrip("/")
+        if not token:
+            raise RuntimeError("SIM_TOKEN missing. Set the simulator OpenAPI token before starting agents.")
         self._timeout = timeout
         self._headers = {
             "X-Open-Token": token,
@@ -45,7 +48,7 @@ class SimClient:
 
     def get_json(self,
                  path: str,
-                 params: dict | None = None
+                 params: dict | None = None, *, timeout: float | None = None
                  ):
         self._wait_query_slot()
         url = self._base_url + "/" + path.lstrip("/")
@@ -53,8 +56,11 @@ class SimClient:
         response = session.get(
             url=url,
             params=params,
-            timeout=self._timeout
+            timeout=self._timeout if timeout is None else timeout
         )
+        if response.status_code in (401, 403):
+            logging.error("SIM_AUTH_FAILED HTTP %d on %s; check SIM_TOKEN and SIM_AGENT_ID",
+                          response.status_code, path)
         response.raise_for_status()
         return response.json()
     
@@ -69,6 +75,9 @@ class SimClient:
             json=body,
             timeout=self._timeout
         )
+        if response.status_code in (401, 403):
+            logging.error("SIM_AUTH_FAILED HTTP %d on %s; check SIM_TOKEN and SIM_AGENT_ID",
+                          response.status_code, path)
         response.raise_for_status()
         return response.json()
 

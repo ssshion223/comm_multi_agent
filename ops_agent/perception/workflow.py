@@ -1,4 +1,5 @@
 import asyncio
+from .impact import Impacts, path_echo
 from .network_sensor import NetworkSensor
 import logging
 from .topology_manager import TopologyManager
@@ -12,6 +13,9 @@ class PerceptionWorkflow:
         self.topology_manager = TopologyManager()
         self.link_budget_analyzer = LinkBudgetAnalyzer()
         self.report_event_queue = report_event_queue
+        self.impacts = Impacts()
+        self._retry_events = []
+        self.network_sensor.known = self.link_budget_analyzer.running_ids
         self._initial_ready = False
         self._sync_lock = asyncio.Lock()
         self.graph = self._build_graph()
@@ -20,8 +24,10 @@ class PerceptionWorkflow:
             acquired = self.network_sensor.initial_acquire()
             if acquired is False:
                 raise RuntimeError("initial acquisition failed")
-            self.topology_manager.load()
-            services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
+            topo, links, details = self.network_sensor.initial_data
+            self.topology_manager.load_data(topo, links)
+            services = self.link_budget_analyzer.load_services(self.topology_manager.topology, details)
+            self.network_sensor.initial_data = None
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True
             self.resume_background()
@@ -40,17 +46,30 @@ class PerceptionWorkflow:
 
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
-            events = self.network_sensor.drain_events()
-            report_events = [
-                event
-                for event in events
-                if not (
-                    event["type"] == "service_state_changed"
-                    and event["payload"]["pathChanged"] is True
-                )
-            ]
+            fresh = self.network_sensor.drain_events()
+            known = self.link_budget_analyzer.running_ids()
+            report_events = [e for e in fresh if not path_echo(e, known)]
             if report_events:
-                self.report_event_queue.put(report_events)
+                self.impacts.capture(report_events, self.topology_manager.topology,
+                                     self.link_budget_analyzer.services_snapshot())
+                if self.report_event_queue is not None:
+                    self.report_event_queue.put(report_events)
+            events = self._retry_events + fresh
+            # Keep link and node transitions ordered. Merge repeated service
+            # notifications into one final-state read per service per batch.
+            others, updates = [], {}
+            for event in events:
+                if event["type"] != "service_state_changed":
+                    others.append(event)
+                    continue
+                payload = event["payload"]
+                sid = payload["serviceId"]
+                prior = updates.get(sid, {}).get("payload", {})
+                changed = bool(payload.get("pathChanged") or prior.get("pathChanged")
+                               or (prior and prior["status"] != payload["status"]))
+                updates[sid] = {**event, "payload": {**payload, "pathChanged": changed}}
+            events = others + list(updates.values())
+            self._retry_events = events
             self.topology_manager.topo_event_update(events)
             updated_service_ids = self.link_budget_analyzer.service_event_update(
                 events,
@@ -61,6 +80,7 @@ class PerceptionWorkflow:
                     self.link_budget_analyzer.services_snapshot(),
                     service_ids=updated_service_ids,
                 )
+            self._retry_events = []
             return {"sync_net_state": True, "error": None}
         except Exception:
             raise RuntimeError("sync net state failed")
@@ -76,7 +96,8 @@ class PerceptionWorkflow:
         try:
             # Keep all services internally for background bandwidth accounting;
             # only test services are candidates for downstream route planning.
-            snapshot = OpsSnapshot(
+            seq, impacts = self.impacts.snapshot()
+            snapshot = OpsSnapshot(impact_seq=seq, impacts=impacts,
                 link_res=dict(self.link_budget_analyzer.residual_bw),
                 network_topo=self.topology_manager.topology,
                 clusters_graph=self.topology_manager.cluster_graph,
