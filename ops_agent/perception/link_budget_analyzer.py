@@ -4,6 +4,10 @@ from pathlib import Path
 from threading import RLock, Event, Thread
 from copy import deepcopy
 
+from http_utility.sim_client import (
+    SERVICE_BACKGROUND_RETRY_TIMEOUT,
+    SERVICE_DETAIL_TIMEOUT,
+)
 from ..data_class import QoS, Service, NetworkTopology
 
 SERVICE_PATH = Path(__file__).resolve().parent.parent.parent / "json" / "services.json"
@@ -34,6 +38,9 @@ class LinkBudgetAnalyzer:
     def __init__(self):
         self.services_lock = RLock()
         self._missing_qos = set()
+        self._missing_services = set()
+        self._known_requirements = set()
+        self._pending_changed_services = set()
         self._qos_stop = Event()
         self._qos_thread = None
         self.on_qos_changed = None
@@ -70,41 +77,26 @@ class LinkBudgetAnalyzer:
         with open(SERVICE_PATH, "r", encoding="utf-8") as f:
             service_data = json.load(f)
         services: dict[str, Service] = {}
+        missing_qos: set[str] = set()
+        known_requirements: set[str] = set()
         defaults = self._parallel_defaults(topology) if topology else {}
         budget_paths = {}
         for item in service_data.values():
             if item.get("code") != 0:
                 raise ValueError(f"Invalid service response: {item.get('code')} {item.get('msg')}")
-            item = item["data"]
-            requirement = item.get("requirement") or {}
-            if not self._complete_qos(requirement):
-                self._missing_qos.add(item["serviceId"])
-            service_id = item["serviceId"]
-            service_path = item["path"]
-            paths = [
-                segment["id"]
-                for segment in service_path["segments"]
-                if segment["type"] == "link"
-            ] if service_path else []
-            if service_id.startswith("BGV"):
-                category = "background"
-            elif service_id.startswith("TSV"):
-                category = "test"
-            service = Service(
-                service_id=service_id,
-                category=category,
-                service_type=item["serviceType"],
-                src_node_id=item["srcNodeId"],
-                dst_node_id=item["dstNodeId"],
-                priority=item["priority"],
-                status=item["status"] == "running",
-                requirement=self._qos_for(item["serviceType"], requirement),
-                paths=paths,
-                qos_meet=(item.get("actual") or {}).get("qosMeet"),
-            )
+            detail = item["data"]
+            requirement = detail.get("requirement") or {}
+            service_id = detail["serviceId"]
+            if self._complete_qos(requirement):
+                known_requirements.add(service_id)
+            else:
+                missing_qos.add(service_id)
+            service_path = detail.get("path")
+            paths = self._paths_from_detail(detail)
+            service = self._service_from_detail(detail)
             services[service.service_id] = service
             # P00000 is the simulator's initial path marker. Keep reported paths intact.
-            if (category == "background" and service.status and service_path
+            if (service.category == "background" and service.status and service_path
                     and service_path.get("pathId") == "P00000"
                     and service_path.get("source", "system") == "system"
                     and any(lid in defaults for lid in paths)):
@@ -112,9 +104,42 @@ class LinkBudgetAnalyzer:
 
         with self.services_lock:
             self.services = services
+            self._missing_qos = missing_qos
+            self._missing_services = set()
+            self._known_requirements = known_requirements
+            self._pending_changed_services = set()
             self._budget_paths = budget_paths
         logging.info("Initial background paths adjusted for bandwidth accounting: %d", len(budget_paths))
         return self.services
+
+    @staticmethod
+    def _paths_from_detail(detail) -> list[str]:
+        service_path = detail.get("path") or {}
+        return [
+            segment["id"]
+            for segment in (service_path.get("segments") or [])
+            if segment.get("type") == "link"
+        ]
+
+    def _service_from_detail(self, detail) -> Service:
+        service_id = detail["serviceId"]
+        requirement = detail.get("requirement") or {}
+        if service_id.startswith("BGV"):
+            category = "background"
+        else:
+            category = "test"
+        return Service(
+            service_id=service_id,
+            category=category,
+            service_type=detail["serviceType"],
+            src_node_id=detail["srcNodeId"],
+            dst_node_id=detail["dstNodeId"],
+            priority=detail["priority"],
+            status=detail.get("status") == "running",
+            requirement=self._qos_for(detail["serviceType"], requirement),
+            paths=self._paths_from_detail(detail),
+            qos_meet=(detail.get("actual") or {}).get("qosMeet"),
+        )
 
     @staticmethod
     def _qos_for(service_type, requirement):
@@ -133,19 +158,101 @@ class LinkBudgetAnalyzer:
         with self.services_lock:
             return deepcopy(self.services)
 
+    def mark_missing_services(self, service_ids):
+        with self.services_lock:
+            self._missing_services.update(
+                service_id for service_id in service_ids if service_id
+            )
+
+    def pop_changed_services(self) -> set[str]:
+        with self.services_lock:
+            changed = set(self._pending_changed_services)
+            self._pending_changed_services.clear()
+            return changed
+
+    @staticmethod
+    def _get_service_detail(
+            client,
+            service_id,
+            *,
+            warn=False,
+            timeout=SERVICE_DETAIL_TIMEOUT,
+    ):
+        try:
+            response = client.get_json(
+                path=f"/services/{service_id}",
+                timeout=timeout,
+            )
+        except Exception as error:
+            log = logging.warning if warn else logging.debug
+            log("Service detail unavailable for %s: %s", service_id, error)
+            return None
+        if response.get("code") != 0:
+            return None
+        detail = response.get("data")
+        if not isinstance(detail, dict) or detail.get("serviceId") != service_id:
+            return None
+        return detail
+
+    def _apply_service_detail_locked(self, service_id, detail) -> bool:
+        """Apply one complete detail response; caller holds services_lock."""
+        requirement = detail.get("requirement") or {}
+        complete = self._complete_qos(requirement)
+        service = self.services.get(service_id)
+        if service is None:
+            service = self._service_from_detail(detail)
+            self.services[service_id] = service
+            self._missing_services.discard(service_id)
+            if complete:
+                self._missing_qos.discard(service_id)
+                self._known_requirements.add(service_id)
+            else:
+                self._missing_qos.add(service_id)
+            self._pending_changed_services.add(service_id)
+            return True
+
+        changed = False
+        paths = self._paths_from_detail(detail)
+        if detail.get("path") and service.paths != paths:
+            service.paths = paths
+            self._budget_paths.pop(service_id, None)
+            changed = True
+        actual = detail.get("actual") or {}
+        if actual:
+            service.qos_meet = actual.get("qosMeet")
+        if complete:
+            qos = self._qos_for(detail["serviceType"], requirement)
+            if service.requirement != qos:
+                if service.status:
+                    changed = True
+                service.requirement = qos
+            self._missing_qos.discard(service_id)
+            self._known_requirements.add(service_id)
+        else:
+            if service_id not in self._known_requirements:
+                self._missing_qos.add(service_id)
+        self._missing_services.discard(service_id)
+        if changed:
+            self._pending_changed_services.add(service_id)
+        return changed
+
     def start_qos_retry(self, client):
         with self.services_lock:
             self._start_qos_retry_locked(client)
 
     def _start_qos_retry_locked(self, client):
-        if not self._missing_qos or self._qos_stop.is_set():
+        if not (self._missing_qos or self._missing_services) or self._qos_stop.is_set():
             return
         if self._qos_thread and self._qos_thread.is_alive():
             return
+
         def retry():
             while not self._qos_stop.is_set():
                 with self.services_lock:
-                    pending = sorted(self._missing_qos, key=lambda sid: not sid.startswith("TSV"))
+                    pending = sorted(
+                        self._missing_qos | self._missing_services,
+                        key=lambda sid: not sid.startswith("TSV"),
+                    )
                     if not pending:
                         self._qos_thread = None
                         return
@@ -153,26 +260,32 @@ class LinkBudgetAnalyzer:
                 for service_id in pending:
                     if self._qos_stop.is_set():
                         return
-                    try:
-                        response = client.get_json(path=f"/services/{service_id}")
-                        requirement = (response.get("data") or {}).get("requirement") or {}
-                        if response.get("code") != 0 or not self._complete_qos(requirement):
-                            continue
-                        qos = QoS(requirement["delayMs"], requirement["jitterMs"],
-                                  int(requirement["bandwidthBps"]), requirement["ber"],
-                                  requirement["packetLossRate"])
-                        with self.services_lock:
-                            service = self.services.get(service_id)
-                            if service is not None:
-                                if service.status and service.requirement != qos:
-                                    changed = True
-                                service.requirement = qos
-                                self._missing_qos.discard(service_id)
-                    except Exception:
-                        logging.warning("QoS retry failed for %s", service_id, exc_info=True)
+                    timeout = (
+                        SERVICE_DETAIL_TIMEOUT
+                        if service_id.startswith("TSV")
+                        else SERVICE_BACKGROUND_RETRY_TIMEOUT
+                    )
+                    detail = self._get_service_detail(
+                        client,
+                        service_id,
+                        timeout=timeout,
+                    )
+                    if detail is None:
+                        continue
+                    with self.services_lock:
+                        changed = self._apply_service_detail_locked(
+                            service_id,
+                            detail,
+                        ) or changed
                 if changed and self.on_qos_changed:
                     self.on_qos_changed()
-                self._qos_stop.wait(1)
+                with self.services_lock:
+                    has_test = any(
+                        sid.startswith("TSV")
+                        for sid in self._missing_qos | self._missing_services
+                    )
+                self._qos_stop.wait(0.5 if has_test else 1.0)
+
         self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
         self._qos_thread.start()
 
@@ -191,56 +304,33 @@ class LinkBudgetAnalyzer:
                     service = self.services[service_id]
                     service.status = is_running
                 if event["payload"]["pathChanged"] is True:
-                    service_res = client.get_json(
-                        path=f"/services/{service_id}"
+                    detail = self._get_service_detail(
+                        client,
+                        service_id,
+                        warn=True,
                     )
-                    service_path = service_res["data"]["path"]
-                    paths = [
-                        segment["id"]
-                        for segment in service_path["segments"]
-                        if segment["type"] == "link"
-                    ]
+                    if detail is None:
+                        with self.services_lock:
+                            self._missing_services.add(service_id)
+                        continue
                     with self.services_lock:
-                        self.services[service_id].paths = paths
-                        self._budget_paths.pop(service_id, None)
+                        self._apply_service_detail_locked(service_id, detail)
                     updated_service_ids.append(service_id)
             else:
                 if is_running:
-                    service_res = client.get_json(
-                        path=f"/services/{service_id}"
+                    detail = self._get_service_detail(
+                        client,
+                        service_id,
+                        warn=True,
                     )
-                    service_data = service_res["data"]
-                    requirement = service_data.get("requirement") or {}
-                    service_path = service_data["path"]
-                    paths = [
-                        segment["id"]
-                        for segment in service_path["segments"]
-                        if segment["type"] == "link"
-                    ]
-
-                    if service_id.startswith("BGV"):
-                        category = "background"
-                    elif service_id.startswith("TSV"):
-                        category = "test"
-
-                    service = Service(
-                        service_id=service_id,
-                        category=category,
-                        service_type=service_data["serviceType"],
-                        src_node_id=service_data["srcNodeId"],
-                        dst_node_id=service_data["dstNodeId"],
-                        priority=service_data["priority"],
-                        status=is_running,
-                        requirement=self._qos_for(service_data["serviceType"], requirement),
-                        paths=paths,
-                        qos_meet=(service_data.get("actual") or {}).get("qosMeet"),
-                    )
+                    if detail is None:
+                        with self.services_lock:
+                            self._missing_services.add(service_id)
+                        continue
                     with self.services_lock:
-                        self.services[service_id] = service
-                        if not self._complete_qos(requirement):
-                            self._missing_qos.add(service_id)
-                    self.start_qos_retry(client)
+                        self._apply_service_detail_locked(service_id, detail)
                     updated_service_ids.append(service_id)
+        self.start_qos_retry(client)
         return updated_service_ids
 
     @staticmethod

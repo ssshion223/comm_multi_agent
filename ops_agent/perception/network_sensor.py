@@ -1,7 +1,12 @@
 import json
+import logging
 import time
 import queue
 from http_utility import SimClient
+from http_utility.sim_client import (
+    SERVICE_DETAIL_TIMEOUT,
+    SERVICE_REFRESH_TIMEOUT,
+)
 from pathlib import Path
 from threading import Thread
 from requests.exceptions import HTTPError
@@ -12,6 +17,7 @@ class NetworkSensor:
         self.ws = Path(__file__).resolve().parent.parent.parent
         self._thread: Thread | None = None
         self._cursor = 0
+        self.missing_service_ids: set[str] = set()
         self.event_queue = queue.Queue()
         self._notifier = None
         self.on_simulation_ended = None
@@ -24,14 +30,23 @@ class NetworkSensor:
         links_path = "/links"
         services_path = "/services"
         try:
-            topo_res = self.client.get_json(path=topo_path)
+            topo_res = self.client.get_json(
+                path=topo_path,
+                timeout=SERVICE_REFRESH_TIMEOUT,
+            )
             if int(topo_res["code"]) != 0:
                 raise RuntimeError(
                     f"topology acquisition failed: "
                     f"code={topo_res['code']}, msg={topo_res.get('msg')}"
                 )
-            link_res = self.client.get_json(path=links_path)
-            service_res = self.client.get_json(path=services_path)
+            link_res = self.client.get_json(
+                path=links_path,
+                timeout=SERVICE_REFRESH_TIMEOUT,
+            )
+            service_res = self.client.get_json(
+                path=services_path,
+                timeout=SERVICE_REFRESH_TIMEOUT,
+            )
             if any(
                 int(response["code"]) != 0
                 for response in (topo_res, link_res, service_res)
@@ -45,7 +60,43 @@ class NetworkSensor:
             # with open(f"{self.ws}/json/services_rough.json", "w", encoding="utf-8") as f:
             #     json.dump(service_res["data"], f, ensure_ascii=False, indent=4)
             service_ids: list[str] = [service["serviceId"] for service in service_res["data"]["services"]]
-            service_details = self.client.get_json_many(path="/services", ids=service_ids)
+            service_details: dict[str, dict] = {}
+            if service_ids:
+                # One leader request waits for the shared service cache when it
+                # is already refreshing.  Subsequent detail reads then hit the
+                # newly published cache instead of piling up on its condition.
+                leader = service_ids[0]
+                try:
+                    response = self.client.get_json(
+                        path=f"/services/{leader}",
+                        timeout=SERVICE_REFRESH_TIMEOUT,
+                    )
+                    if response.get("code") == 0:
+                        service_details[leader] = response
+                except Exception:
+                    logging.warning(
+                        "Initial service detail leader failed: %s",
+                        leader,
+                        exc_info=True,
+                    )
+
+                remaining = [sid for sid in service_ids if sid not in service_details]
+                fetched, _errors = self.client.get_json_many_partial(
+                    path="/services",
+                    ids=remaining,
+                    timeout=SERVICE_DETAIL_TIMEOUT,
+                )
+                for sid, response in fetched.items():
+                    if response.get("code") == 0:
+                        service_details[sid] = response
+
+            self.missing_service_ids = set(service_ids) - set(service_details)
+            if self.missing_service_ids:
+                logging.warning(
+                    "Initial service details incomplete: missing=%d sample=%s",
+                    len(self.missing_service_ids),
+                    sorted(self.missing_service_ids)[:10],
+                )
             with open(f"{self.ws}/json/services.json", "w", encoding="utf-8") as f:
                 json.dump(service_details, f, ensure_ascii=False, indent=4)
             return True
@@ -69,7 +120,8 @@ class NetworkSensor:
                 try:
                     reply = self.client.get_json(
                         path="/events",
-                        params={"sinceTsUs": self._cursor, "limit": 1000}
+                        params={"sinceTsUs": self._cursor, "limit": 1000},
+                        timeout=SERVICE_DETAIL_TIMEOUT,
                     )
                 except HTTPError as error:
                     if error.response is None:

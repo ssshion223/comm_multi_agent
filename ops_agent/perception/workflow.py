@@ -24,6 +24,9 @@ class PerceptionWorkflow:
                 raise RuntimeError("initial acquisition failed")
             self.topology_manager.load()
             services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
+            self.link_budget_analyzer.mark_missing_services(
+                self.network_sensor.missing_service_ids
+            )
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True
             self.resume_background()
@@ -62,6 +65,10 @@ class PerceptionWorkflow:
                 events,
                 self.network_sensor.client,
             )
+            updated_service_ids = list(dict.fromkeys(
+                updated_service_ids
+                + sorted(self.link_budget_analyzer.pop_changed_services())
+            ))
             if updated_service_ids:
                 self.topology_manager.bind_uav_masters(
                     self.link_budget_analyzer.services_snapshot(),

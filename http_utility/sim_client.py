@@ -1,12 +1,16 @@
 import requests
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from config.configuration import (
     sim_base_url,
     sim_token,
     sim_agent_id
 )
+
+SERVICE_DETAIL_TIMEOUT = 1.0
+SERVICE_BACKGROUND_RETRY_TIMEOUT = 2.0
+SERVICE_REFRESH_TIMEOUT = 20.0
 
 
 class SimClient:
@@ -16,8 +20,8 @@ class SimClient:
             token: str = sim_token,
             agent_id: str = sim_agent_id,
             timeout: float = 30,
-            max_workers: int = 24,
-            max_queries_persec: float = 80
+            max_workers: int = 8,
+            max_queries_persec: float = 100
             ):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -73,17 +77,46 @@ class SimClient:
         response.raise_for_status()
         return response.json()
 
-    def get_json_many(self, path: str, ids: list[str]) -> dict[str, dict]:
+    def get_json_many_partial(
+            self,
+            path: str,
+            ids: list[str],
+            *,
+            timeout: float | None = None,
+    ) -> tuple[dict[str, dict], dict[str, Exception]]:
+        """Fetch details concurrently and return successful results plus failures."""
         futures = {
-            _id: self._executor.submit(
+            self._executor.submit(
                 self.get_json,
-                f"{path.lstrip('/')}/{_id}"
-            )
+                f"{path.lstrip('/')}/{_id}",
+                timeout=timeout,
+            ): _id
             for _id in dict.fromkeys(ids)
         }
         results: dict[str, dict] = {}
-        for _id, future in futures.items():
-            results[_id] = future.result()
+        errors: dict[str, Exception] = {}
+        for future in as_completed(futures):
+            _id = futures[future]
+            try:
+                results[_id] = future.result()
+            except Exception as error:
+                errors[_id] = error
+        return results, errors
+
+    def get_json_many(
+            self,
+            path: str,
+            ids: list[str],
+            *,
+            timeout: float | None = None,
+    ) -> dict[str, dict]:
+        results, errors = self.get_json_many_partial(
+            path,
+            ids,
+            timeout=timeout,
+        )
+        if errors:
+            raise next(iter(errors.values()))
         return results
     
     def _get_session(self) -> requests.Session:
