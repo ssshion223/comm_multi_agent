@@ -8,6 +8,7 @@ from http_utility.sim_client import (
     SERVICE_BACKGROUND_RETRY_TIMEOUT,
     SERVICE_DETAIL_TIMEOUT,
 )
+from http_utility.service_cache_gate import ServiceCacheRefreshing
 from ..data_class import QoS, Service, NetworkTopology
 
 SERVICE_PATH = Path(__file__).resolve().parent.parent.parent / "json" / "services.json"
@@ -179,10 +180,20 @@ class LinkBudgetAnalyzer:
             timeout=SERVICE_DETAIL_TIMEOUT,
     ):
         try:
-            response = client.get_json(
-                path=f"/services/{service_id}",
-                timeout=timeout,
-            )
+            getter = getattr(client, "get_service_detail", None)
+            if getter is None:
+                response = client.get_json(
+                    path=f"/services/{service_id}",
+                    timeout=timeout,
+                )
+            else:
+                response = getter(
+                    service_id,
+                    timeout=timeout,
+                    wait=False,
+                )
+        except ServiceCacheRefreshing:
+            return None
         except Exception as error:
             log = logging.warning if warn else logging.debug
             log("Service detail unavailable for %s: %s", service_id, error)
@@ -256,6 +267,9 @@ class LinkBudgetAnalyzer:
                     if not pending:
                         self._qos_thread = None
                         return
+                wait_ready = getattr(client, "wait_service_cache_ready", None)
+                if wait_ready is not None and not wait_ready(0.25):
+                    continue
                 changed = False
                 for service_id in pending:
                     if self._qos_stop.is_set():
@@ -277,6 +291,8 @@ class LinkBudgetAnalyzer:
                             service_id,
                             detail,
                         ) or changed
+                    if wait_ready is not None and not wait_ready(0):
+                        break
                 if changed and self.on_qos_changed:
                     self.on_qos_changed()
                 with self.services_lock:

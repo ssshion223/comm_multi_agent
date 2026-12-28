@@ -2,11 +2,13 @@ import requests
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from requests.exceptions import RequestException, Timeout
 from config.configuration import (
     sim_base_url,
     sim_token,
     sim_agent_id
 )
+from .service_cache_gate import ServiceCacheGate, ServiceCacheRefreshing
 
 SERVICE_DETAIL_TIMEOUT = 1.0
 SERVICE_BACKGROUND_RETRY_TIMEOUT = 2.0
@@ -39,7 +41,10 @@ class SimClient:
             max_workers=max_workers,
             thread_name_prefix="sim_read"
         )
+        self._service_cache_gate = ServiceCacheGate(self)
+
     def close(self):
+        self._service_cache_gate.stop()
         self._executor.shutdown(wait=True, cancel_futures=False)
         with self._sessions_lock:
             sessions = self._sessions
@@ -118,6 +123,77 @@ class SimClient:
         if errors:
             raise next(iter(errors.values()))
         return results
+
+    def start_service_probe(self, service_ids):
+        self._service_cache_gate.start(service_ids)
+
+    def wait_service_cache_ready(self, timeout=None):
+        return self._service_cache_gate.wait_ready(timeout)
+
+    def get_service_detail(
+            self,
+            service_id: str,
+            *,
+            timeout: float | None = None,
+            wait: bool = False,
+            wait_timeout: float | None = 0,
+    ):
+        gate = self._service_cache_gate
+        ready = gate.wait_ready(wait_timeout) if wait else gate.wait_ready(0)
+        if not ready:
+            raise ServiceCacheRefreshing(
+                f"service cache refreshing before /services/{service_id}"
+            )
+        try:
+            response = self.get_json(
+                path=f"/services/{service_id}",
+                timeout=self._timeout if timeout is None else timeout,
+            )
+        except (Timeout, RequestException) as error:
+            gate.mark_refresh(type(error).__name__)
+            raise
+        if response.get("code") in (2001, 2002):
+            gate.mark_refresh(f"code_{response.get('code')}")
+        elif response.get("code") == 0:
+            data = response.get("data") or {}
+            if data.get("status") != "running":
+                gate.rotate_probe(service_id)
+        return response
+
+    def get_service_details_many_partial(
+            self,
+            service_ids: list[str],
+            *,
+            timeout: float | None = None,
+            wait_timeout: float | None = SERVICE_REFRESH_TIMEOUT,
+    ) -> tuple[dict[str, dict], dict[str, Exception]]:
+        gate = self._service_cache_gate
+        if not gate.wait_ready(wait_timeout):
+            error = ServiceCacheRefreshing("service cache did not become ready")
+            return {}, {sid: error for sid in service_ids}
+        futures = {
+            self._executor.submit(
+                self.get_service_detail,
+                _id,
+                timeout=timeout,
+                wait=False,
+            ): _id
+            for _id in dict.fromkeys(service_ids)
+        }
+        results: dict[str, dict] = {}
+        errors: dict[str, Exception] = {}
+        for future in as_completed(futures):
+            _id = futures[future]
+            try:
+                results[_id] = future.result()
+            except Exception as error:
+                errors[_id] = error
+        if errors or any(
+                response.get("code") in (2001, 2002)
+                for response in results.values()
+        ):
+            gate.mark_refresh("detail_batch_refresh")
+        return results, errors
     
     def _get_session(self) -> requests.Session:
         session = getattr(self._local, "session", None)

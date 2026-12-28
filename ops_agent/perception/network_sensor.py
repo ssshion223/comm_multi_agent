@@ -62,29 +62,33 @@ class NetworkSensor:
             service_ids: list[str] = [service["serviceId"] for service in service_res["data"]["services"]]
             service_details: dict[str, dict] = {}
             if service_ids:
-                # One leader request waits for the shared service cache when it
-                # is already refreshing.  Subsequent detail reads then hit the
-                # newly published cache instead of piling up on its condition.
-                leader = service_ids[0]
-                try:
-                    response = self.client.get_json(
-                        path=f"/services/{leader}",
-                        timeout=SERVICE_REFRESH_TIMEOUT,
-                    )
-                    if response.get("code") == 0:
-                        service_details[leader] = response
-                except Exception:
-                    logging.warning(
-                        "Initial service detail leader failed: %s",
-                        leader,
-                        exc_info=True,
-                    )
+                services = service_res["data"]["services"]
+                running_tests = [
+                    service["serviceId"] for service in services
+                    if service["serviceId"].startswith("TSV")
+                    and service.get("status") == "running"
+                ]
+                all_tests = [
+                    service["serviceId"] for service in services
+                    if service["serviceId"].startswith("TSV")
+                ]
+                running_services = [
+                    service["serviceId"] for service in services
+                    if service.get("status") == "running"
+                ]
+                probe_ids = (
+                    running_tests + running_services + all_tests + service_ids
+                )
+                self.client.start_service_probe(probe_ids)
+                if not self.client.wait_service_cache_ready(
+                        SERVICE_REFRESH_TIMEOUT,
+                ):
+                    raise RuntimeError("service cache probe did not become ready")
 
-                remaining = [sid for sid in service_ids if sid not in service_details]
-                fetched, _errors = self.client.get_json_many_partial(
-                    path="/services",
-                    ids=remaining,
+                fetched, _errors = self.client.get_service_details_many_partial(
+                    service_ids,
                     timeout=SERVICE_DETAIL_TIMEOUT,
+                    wait_timeout=SERVICE_REFRESH_TIMEOUT,
                 )
                 for sid, response in fetched.items():
                     if response.get("code") == 0:
