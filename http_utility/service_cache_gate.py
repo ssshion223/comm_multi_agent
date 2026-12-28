@@ -55,6 +55,12 @@ class ServiceCacheGate:
             str(service_id) for service_id in candidates if service_id
         ))
         with self._lock:
+            if (
+                ids == self._candidates
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                return
             self._candidates = ids
             self._index = 0
             self._state = "UNKNOWN"

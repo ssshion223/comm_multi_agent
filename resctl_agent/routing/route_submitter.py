@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import uuid4
 import logging
 import time
-from requests.exceptions import HTTPError, RequestException, Timeout
+from requests.exceptions import HTTPError, RequestException
 
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
 
@@ -14,13 +14,15 @@ from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlannin
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 _CONFIRM_TIMEOUT = 120.0
 _RETRY_DELAY = 1.0
-_PROBE_TIMEOUT = 0.2
-_PROBE_MAX_WAIT = 10.0
+_CACHE_READY_TIMEOUT = 10.0
+_CACHE_WAIT_SLICE = 0.05
 
 
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
     def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
+    def start_service_probe(self, service_ids: Sequence[str]) -> None: ...
+    def wait_service_cache_ready(self, timeout: float | None = None) -> bool: ...
 
 
 class RouteSubmitter:
@@ -36,28 +38,47 @@ class RouteSubmitter:
         self.result: PlanningResult | None = None
         self.submission_stop_code: int | None = None
 
-    def _probe_before_post(self, sid, should_stop, should_interrupt):
-        """Wait for two fast reads. Only cancellation can veto a POST."""
-        deadline = time.monotonic() + _PROBE_MAX_WAIT
-        fast = 0
-        while fast < 2:
+    def _start_service_probe(self, services):
+        starter = getattr(self.client, 'start_service_probe', None)
+        if starter is None:
+            return
+        ordered = sorted(services, key=lambda service: service.service_id)
+        running_tests = [
+            service.service_id for service in ordered
+            if service.status and service.service_id.startswith('TSV')
+        ]
+        running_any = [
+            service.service_id for service in ordered if service.status
+        ]
+        all_tests = [
+            service.service_id for service in ordered
+            if service.service_id.startswith('TSV')
+        ]
+        candidates = running_tests + running_any + all_tests + [
+            service.service_id for service in ordered
+        ]
+        if candidates:
+            starter(candidates)
+
+    def _wait_cache_ready(self, should_stop, should_interrupt):
+        """Wait for the global cache probe; cancellation still vetoes POST."""
+        waiter = getattr(self.client, 'wait_service_cache_ready', None)
+        if waiter is None:
+            return True
+        deadline = time.monotonic() + _CACHE_READY_TIMEOUT
+        while True:
             if should_stop() or should_interrupt():
                 return False
-            start = time.monotonic()
-            remaining = deadline - start
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
-            try:
-                self.client.get_json(f'/services/{sid}/path',
-                                     timeout=min(_PROBE_TIMEOUT, remaining))
-            except Timeout:
-                fast = 0
-                continue
-            except (RequestException, ValueError):
-                # A failed probe says nothing about the outcome of a POST.
-                break
-            fast = fast + 1 if time.monotonic() - start < _PROBE_TIMEOUT else 0
-        return True
+                logging.warning(
+                    'Service cache gate still refreshing after %.1fs; '
+                    'continuing with submission',
+                    _CACHE_READY_TIMEOUT,
+                )
+                return True
+            if waiter(min(_CACHE_WAIT_SLICE, remaining)):
+                return True
 
     def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
@@ -105,6 +126,8 @@ class RouteSubmitter:
             time.sleep(0.1)
             if should_stop():
                 break
+            if not self._wait_cache_ready(should_stop, lambda: False):
+                return False
             attempts += 1
             try:
                 response = self.client.get_json(f'/services/{service_id}/path')
@@ -173,6 +196,7 @@ class RouteSubmitter:
         by_id = {s.service_id: s for s in services}
         if len(by_id) != len(services):
             raise ValueError('Duplicate service_id')
+        self._start_service_probe(services)
         routes = dict(result.accepted)
         if fallback is not None:
             if routes.keys() & fallback.routes.keys():
@@ -217,6 +241,8 @@ class RouteSubmitter:
                     time.sleep(min(remaining, 0.1))
             current_path = (paths_snapshot[sid] if paths_snapshot is not None
                             else by_id[sid].paths)
+            if not self._wait_cache_ready(should_stop, should_interrupt):
+                break
             try:
                 cached = _ACCEPTED_PATHS.get(sid)
                 if retry_at is not None or (
@@ -239,7 +265,7 @@ class RouteSubmitter:
             except (RequestException, KeyError, TypeError, ValueError) as error:
                 logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                 continue
-            if not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
+            if not self._wait_cache_ready(should_stop, should_interrupt):
                 break
             try:
                 if should_stop() or should_interrupt():
