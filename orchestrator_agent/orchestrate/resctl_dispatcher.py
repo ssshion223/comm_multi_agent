@@ -56,5 +56,6 @@ class ResctlDispatcher:
             "type": "PLAN_PATH",
             "payload": {"opsSnapshot": state.get("ops_snapshot"), "batch": batch,
                         "changed": sorted(self.changed),
+                        "initialization": bool(state.get("initialization")),
                         "generation": os.getenv("AGENT_GENERATION", "")}
         }, timeout=86400)

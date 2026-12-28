@@ -54,7 +54,8 @@ class RoutingWorkflow:
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
         return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
-                                  blocks=self.interrupt.blocks)
+                                  blocks=self.interrupt.blocks,
+                                  initial=bool(state.get("initialization", False)))
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
         # A relaxed fallback on a partial view could overload an unrelated
@@ -89,6 +90,7 @@ class RoutingWorkflow:
         data = scope(data)
         state = RoutingGraphState(
             impacts=data.get("impacts") or {},
+            initialization=bool(data.get("initialization", False)),
             network_topo=data["network_topo"],
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],

@@ -55,6 +55,9 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 changes.update(self.pending_interrupt[1])
                 self.pending_interrupt = None
             data = decode_input(payload["opsSnapshot"])
+            # The initial rollout is marked by the orchestrator so the submitter
+            # can post independent routes before waiting for their installs.
+            data["initialization"] = bool(payload.get("initialization"))
             self.batch = batch
             interrupt = self.resctl_agent.routing_workflow.interrupt
             interrupt.clear()

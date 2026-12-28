@@ -148,7 +148,7 @@ class RouteSubmitter:
                       paths_snapshot: Mapping[str, Sequence[str]] | None = None,
                       *, topology,
                       should_stop=lambda: False, should_interrupt=lambda: False,
-                      blocks=None) -> dict[str, dict]:
+                      blocks=None, initial: bool = False) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
         self.receipts = {}
@@ -175,20 +175,29 @@ class RouteSubmitter:
             item[0],
         ))
         pending = deque((sid, path, None) for sid, path in ordered_routes)
+        if initial and len(pending) > 1:
+            return self._submit_initial_batch(
+                pending, by_id, result, paths_snapshot, work,
+                should_stop=should_stop, should_interrupt=should_interrupt, blocks=blocks)
         while pending:
             sid, path, retry_at = pending.popleft()
             if should_stop():
                 break
             if should_interrupt():
-                if self.request_ids or blocks is None:
+                # An event no longer discards the rest of the batch. Only routes
+                # touching the changed objects are deferred; independent routes
+                # keep installing while the event is handed to the next pass.
+                if blocks is None:
                     break
                 if sid not in result.accepted or blocks(sid, path, by_id[sid].paths):
                     logging.info("DEFER service=%s reason=stale_snapshot", sid)
                     continue
             if retry_at is not None:
                 while (remaining := retry_at - time.monotonic()) > 0:
-                    if should_stop() or should_interrupt():
-                        return dict(self.receipts)
+                    if should_stop():
+                        break
+                    if should_interrupt() and blocks is None:
+                        break
                     time.sleep(min(remaining, 0.1))
             current_path = (paths_snapshot[sid] if paths_snapshot is not None
                             else by_id[sid].paths)
@@ -225,9 +234,10 @@ class RouteSubmitter:
                 if should_stop():
                     break
                 if should_interrupt():
-                    if self.request_ids or blocks is None:
+                    if blocks is None:
                         break
                     if sid not in result.accepted or blocks(sid, path, current_path):
+                        logging.info("DEFER service=%s reason=stale_snapshot", sid)
                         continue
                 logging.info('Route submission: service=%s priority=%s qosMeet=%s '
                              'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
@@ -272,9 +282,168 @@ class RouteSubmitter:
         return dict(self.receipts)
 
 
+    def _submit_initial_batch(self, pending, by_id, result, paths_snapshot, work, *,
+                              should_stop, should_interrupt, blocks) -> dict[str, dict]:
+        """Post independent initial routes before waiting for their installs.
+
+        Waiting for one installation before POSTing the next serializes the
+        whole initial rollout behind the simulator's per-service install time
+        (often 8-20 s).  That is the main reason most test services remain on
+        their default paths through the first 300 s.  The routes are capacity-
+        independent, so POST them back-to-back and confirm them afterwards.
+        """
+        awaiting = []
+        retries = []
+        for sid, path, _ in pending:
+            if should_stop():
+                break
+            if should_interrupt():
+                if blocks is None:
+                    break
+                if sid not in result.accepted or blocks(sid, path, by_id[sid].paths):
+                    logging.info("DEFER service=%s reason=stale_snapshot", sid)
+                    continue
+            current_path = (paths_snapshot[sid] if paths_snapshot is not None
+                            else by_id[sid].paths)
+            try:
+                cached = _ACCEPTED_PATHS.get(sid)
+                if paths_snapshot is not None and cached and cached != tuple(current_path):
+                    check = self.client.get_json(f'/services/{sid}/path')
+                    if check.get('code') in (2001, 2002):
+                        self.submission_stop_code = check['code']
+                        break
+                    if check.get('code') != 0:
+                        continue
+                    current_path = tuple(seg['id'] for seg in check['data']['segments']
+                                         if seg['type'] == 'link')
+                    if cached != current_path:
+                        _ACCEPTED_PATHS.pop(sid, None)
+                if (sid not in self.impacts and sid in self.feasible_current
+                        and cached == tuple(current_path)
+                        and by_id[sid].qos_meet is not False
+                        and time.monotonic() - _CONFIRMED_AT.get(sid, -1e9) < _SETTLE_SECONDS):
+                    logging.info("Settling confirmed route: service=%s", sid)
+                    continue
+                if tuple(current_path) == tuple(path.link_ids) or (
+                        paths_snapshot is None and cached == tuple(path.link_ids)):
+                    logging.info("SKIP service=%s reason=identical_path", sid)
+                    continue
+            except (RequestException, KeyError, TypeError, ValueError) as error:
+                logging.warning('Could not verify conflicting path for %s: %s', sid, error)
+                continue
+            try:
+                if should_stop():
+                    break
+                if should_interrupt():
+                    if blocks is None:
+                        break
+                    if sid not in result.accepted or blocks(sid, path, current_path):
+                        logging.info("DEFER service=%s reason=stale_snapshot", sid)
+                        continue
+                logging.info('Route submission: service=%s priority=%s qosMeet=%s '
+                             'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
+                             by_id[sid].qos_meet, work[sid], path.link_ids)
+                response = self._submit(by_id[sid], path)
+                code = response.get('code')
+                if code == 2003:
+                    logging.warning('Skipping %s: path already changing', sid)
+                    continue
+                if code in (2001, 2002):
+                    self.submission_stop_code = code
+                    break
+                if sid in self.receipts:
+                    awaiting.append((sid, path, response))
+            except (RequestException, RuntimeError) as error:
+                logging.warning('Route submission error for %s: %s', sid, error)
+                if (isinstance(error, RequestException)
+                        and (not isinstance(error, HTTPError) or error.response is None
+                             or error.response.status_code >= 500)):
+                    logging.warning('Confirming POST with unknown outcome for %s', sid)
+                    if not self._wait_installed(sid, path, {}, should_stop):
+                        _ACCEPTED_PATHS.pop(sid, None)
+                        self.receipts.pop(sid, None)
+                        if self.submission_stop_code in (2001, 2002):
+                            break
+                    else:
+                        _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                        _CONFIRMED_AT[sid] = time.monotonic()
+                continue
+        # Confirm the batches of in-flight installs.  An event arriving here
+        # must not drop accepted routes; the next event_update re-plans them.
+        deadline = time.monotonic() + 120.
+        for index, (sid, path, response) in enumerate(awaiting):
+            if should_stop() or self.submission_stop_code in (2001, 2002):
+                for unconfirmed, _, _ in awaiting[index:]:
+                    self.receipts.pop(unconfirmed, None)
+                    _ACCEPTED_PATHS.pop(unconfirmed, None)
+                break
+            if time.monotonic() > deadline:
+                logging.warning('Initial installation confirmation deadline reached; '
+                                '%d routes deferred to the next pass', len(awaiting) - index)
+                for unconfirmed, _, _ in awaiting[index:]:
+                    self.receipts.pop(unconfirmed, None)
+                    _ACCEPTED_PATHS.pop(unconfirmed, None)
+                break
+            installed = self._wait_installed(sid, path, response, should_stop)
+            if installed:
+                _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                _CONFIRMED_AT[sid] = time.monotonic()
+            else:
+                self.receipts.pop(sid, None)
+                _ACCEPTED_PATHS.pop(sid, None)
+                if installed is None:
+                    retries.append((sid, path))
+                    logging.info('Queued one end-of-batch retry for %s', sid)
+                elif self.submission_stop_code in (2001, 2002):
+                    break
+        for sid, path in retries:
+            if should_stop() or self.submission_stop_code in (2001, 2002):
+                break
+            if should_interrupt():
+                if blocks is None:
+                    break
+                if sid not in result.accepted or blocks(sid, path, by_id[sid].paths):
+                    logging.info("DEFER service=%s reason=stale_snapshot", sid)
+                    continue
+            try:
+                check = self.client.get_json(f'/services/{sid}/path')
+                if check.get('code') in (2001, 2002):
+                    self.submission_stop_code = check['code']
+                    break
+                if check.get('code') != 0:
+                    continue
+                current_path = tuple(seg['id'] for seg in check['data']['segments']
+                                     if seg['type'] == 'link')
+                if tuple(current_path) == tuple(path.link_ids):
+                    logging.info("SKIP service=%s reason=identical_path", sid)
+                    continue
+                logging.info('Route submission: service=%s priority=%s qosMeet=%s '
+                             'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
+                             by_id[sid].qos_meet, work[sid], path.link_ids)
+                response = self._submit(by_id[sid], path)
+                code = response.get('code')
+                if code == 2003:
+                    logging.warning('Skipping %s: path already changing', sid)
+                    continue
+                if code in (2001, 2002):
+                    self.submission_stop_code = code
+                    break
+                if sid in self.receipts:
+                    installed = self._wait_installed(sid, path, response, should_stop)
+                    if installed:
+                        _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                        _CONFIRMED_AT[sid] = time.monotonic()
+                    else:
+                        self.receipts.pop(sid, None)
+                        _ACCEPTED_PATHS.pop(sid, None)
+                        logging.warning('Retry exhausted for %s', sid)
+            except (RequestException, RuntimeError) as error:
+                logging.warning('Initial retry failed for %s: %s', sid, error)
+        return dict(self.receipts)
+
     @classmethod
     def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
-            should_interrupt=lambda: False, blocks=None) -> dict:
+            should_interrupt=lambda: False, blocks=None, initial: bool = False) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -294,7 +463,7 @@ class RouteSubmitter:
                 fallback=state['fallback_result'],
                 paths_snapshot=state['service_paths_snapshot'],
                 topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt,
-                blocks=blocks)
+                blocks=blocks, initial=initial)
             logging.info("BATCH active=%d planned=%d attempted_services=%d installed=%d interrupted=%s stop=%s",
                          sum(s.status for s in state['services'].values()), len(state.get("all_routes", {})),
                          len(submitter.request_ids), len(receipts), should_interrupt(), submitter.submission_stop_code)
