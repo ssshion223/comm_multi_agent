@@ -29,7 +29,8 @@ class RouteSubmitter:
     Stop the batch if installation of an accepted or uncertain POST cannot be confirmed.
     Retry a confirmed mismatch once at the end of the batch with a fresh ID.
     """
-    def __init__(self, client: JsonTransport):
+    def __init__(self, client: JsonTransport, *, install_samples=None):
+        self.install_samples = install_samples
         self.client = client
         self.receipts: dict[str, dict] = {}
         self.request_ids: dict[str, str] = {}
@@ -124,6 +125,12 @@ class RouteSubmitter:
                 links = tuple(segment['id'] for segment in data.get('segments', [])
                               if segment.get('type') == 'link')
                 if (expected_id is None or data.get('pathId') == expected_id) and links == tuple(path.link_ids):
+                    # 只采集已确认目标路径的服务器时间。不要把本机等待时间当作仿真时间。
+                    if self.install_samples is not None and expected_id is not None:
+                        start_us, end_us = receipt.get('tsUs'), response.get('tsUs')
+                        if (type(start_us) in (int, float) and type(end_us) in (int, float)
+                                and 0 <= start_us < end_us <= 2**53):
+                            self.install_samples.append((end_us - start_us) / 1_000_000)
                     logging.info('Path installed: service=%s pathId=%s elapsed=%.3fs',
                                  service_id, expected_id, time.monotonic() - started)
                     return True
@@ -289,7 +296,7 @@ class RouteSubmitter:
 
     @classmethod
     def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
-            should_interrupt=lambda: False) -> dict:
+            should_interrupt=lambda: False, *, install_samples=None) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -298,7 +305,7 @@ class RouteSubmitter:
         else:
             owned = False
         try:
-            submitter = cls(client)
+            submitter = cls(client, install_samples=install_samples)
             receipts = submitter._submit_result(
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],

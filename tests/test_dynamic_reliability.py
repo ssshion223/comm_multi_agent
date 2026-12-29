@@ -1,6 +1,8 @@
 """离线验证历史采集、跨智能体传输、候选筛选和第四步联合评分。"""
 import importlib.util
 import json
+import os
+from collections import deque
 from math import hypot
 from pathlib import Path
 from random import Random
@@ -43,6 +45,15 @@ def change(t, lid, event):
 
 class DynamicTest(unittest.TestCase):
     def setUp(self):
+        # 仅隔离时间权重，逐段核对原始合格时间，仍使用统一的方案比较逻辑。
+        env = patch.dict(os.environ, {"ROUTING_HALF_LIFE_S": "0",
+                                      "ROUTING_TOLERANCE": "0.005",
+                                      "ROUTING_CONTINUITY_WEIGHT": "0.20",
+                                      "ROUTING_HORIZON_S": "100",
+                                      "ROUTING_SWITCH_FALLBACK_S": "1",
+                                      "ROUTING_CONTINUITY_MIN_GOOD_S": "30"})
+        env.start()
+        self.addCleanup(env.stop)
         self.manager = Topology()
         self.net = self.manager.topology = NetworkTopology(
             {n: Node(n, 'ground', None, True) for n in 'ABCD'}, {}, {n: {} for n in 'ABCD'})
@@ -54,6 +65,7 @@ class DynamicTest(unittest.TestCase):
         self.history = ReliabilityHistory(0)
         self.client = Mock()
         self.workflow = RoutingWorkflow.__new__(RoutingWorkflow)
+        self.workflow.install_samples = deque(maxlen=31)
 
     def add(self, lid):
         a, b = lid
@@ -98,7 +110,7 @@ class DynamicTest(unittest.TestCase):
         report = info['history_by_service']['TSV1']
         self.assertEqual(report['bad_intervals'], 1)
         self.assertEqual(report['longest_bad_us'], 90_000_000)
-        self.assertAlmostEqual(report['continuity'], (160**2 + 50**2) / 300**2)
+        self.assertAlmostEqual(report['continuity'], (160**2 + 50**2) / 210**2)
 
     def two_paths(self, end_of_outage):
         self.add('AD')
@@ -111,32 +123,36 @@ class DynamicTest(unittest.TestCase):
         self.batch(100_000_000, *events, change(40_000_000, 'AD', 'link_down'),
                    change(end_of_outage, 'AD', 'link_up'))
 
+    @patch.dict(os.environ, {"ROUTING_SWITCH_FALLBACK_S": "0"})
     def test_equal_availability_prefers_continuity(self):
         self.two_paths(60_000_000)
         plan = self.plan()
         self.assertEqual(plan.accepted['TSV1'].link_ids, ('AD', 'DC'))
         self.assertEqual(plan.solver_info['weighted_reliability'], 3.2)
-        self.assertEqual(plan.solver_info['weighted_continuity'], 1.28)
+        self.assertEqual(plan.solver_info['weighted_continuity'], 2.0)
         self.assertEqual(plan.solver_info['history_by_service']['TSV1'], dict(
             good_us=80_000_000, bad_us=20_000_000, bad_intervals=1, longest_bad_us=20_000_000,
-            current_good_us=40_000_000, continuity=.32))
+            current_good_us=40_000_000, continuity=.5))
 
-    def test_one_microsecond_main_score_advantage_wins(self):
+    @patch.dict(os.environ, {"ROUTING_TOLERANCE": "0"})
+    def test_one_microsecond_advantage_wins_with_zero_tolerance(self):
         self.two_paths(60_000_001)
         plan = self.plan()
         self.assertEqual(plan.accepted['TSV1'].link_ids, ('AB', 'BC'))
         report = plan.solver_info['history_by_service']['TSV1']
-        self.assertEqual(report['continuity'], .16)
+        self.assertEqual(report['continuity'], .25)
         self.assertEqual(report['bad_intervals'], 3)
 
+    @patch.dict(os.environ, {"ROUTING_SWITCH_FALLBACK_S": "0"})
     def test_continuity_before_peak_on_shared_resources(self):
         self.budget.services['TSV2'] = flow('TSV2', 20, 2)
         self.two_paths(60_000_000)
         plan = self.plan()
         self.assertEqual(plan.solver_info['method'], 'input_cost_selected_exact_search')
         self.assertEqual([p.link_ids for p in plan.accepted.values()], [('AD','DC')]*2)
-        self.assertEqual(plan.solver_info['weighted_continuity'], 1.92)
+        self.assertEqual(plan.solver_info['weighted_continuity'], 3.0)
 
+    @patch.dict(os.environ, {"ROUTING_SWITCH_FALLBACK_S": "0"})
     def test_local_search_matches_full_recalculation(self):
         # 8 条业务各 2 个候选，使规划器走多起点和局部换路分支。
         self.budget.services = {f'TSV{i}': flow(f'TSV{i}', 8, i) for i in range(1, 9)}
@@ -147,7 +163,7 @@ class DynamicTest(unittest.TestCase):
         self.assertTrue(all(p.link_ids == ('AD','DC') for p in result.accepted.values()))
         self.assertEqual(result.solver_info['peak_utilization'], .64)
         self.assertEqual(result.solver_info['weighted_reliability'], 28.8)
-        self.assertEqual(result.solver_info['weighted_continuity'], 11.52)
+        self.assertEqual(result.solver_info['weighted_continuity'], 18.0)
         self.assertEqual(result.link_load_bps, {'pos-AD': 64, 'pos-DC': 64})
 
     def test_no_history_and_no_outages(self):
@@ -170,7 +186,7 @@ class DynamicTest(unittest.TestCase):
             runs = [(ok, len(list(group))) for ok, group in groupby(good)]
             bad = [n for ok,n in runs if not ok]
             expected = (sum(good), sum(n*n for ok,n in runs if ok), len(bad), max(bad, default=0),
-                        runs[-1][1] if good[-1] else 0)
+                        runs[-1][1] if good[-1] else 0, None)
             self.assertEqual(summarize_intervals(100, intervals), expected)
 
     def test_degraded_parameters_overlap_node_and_background(self):
@@ -191,7 +207,7 @@ class DynamicTest(unittest.TestCase):
                    bg(40,'running'), bg(60,'stopped'))
         self.assertEqual(self.plan().solver_info['history_by_service']['TSV1'],
                          dict(good_us=50, bad_us=50, bad_intervals=1, longest_bad_us=50,
-                              current_good_us=40, continuity=.17))
+                              current_good_us=40, continuity=.68))
 
     def test_overlapping_failures_in_one_poll(self):
         self.record(0)
@@ -250,8 +266,11 @@ class DynamicTest(unittest.TestCase):
             p = c.paths[0]
             for load, expected in [(20, 1), (40, .4), (20, 1)]:
                 self.assertEqual(model.score(c.service, p, dict.fromkeys(p.resource_ids, load)), expected)
-        # 两条一起为 7 × 0.4，单独保障优先级为 4 的业务更优。
-        self.assertEqual(set(self.plan().accepted), {'TSV1'})
+        # 当前容量可承载两条业务，优先保护优先级和 7，按共享负载计算历史主分。
+        plan = self.plan()
+        self.assertEqual(set(plan.accepted), {'TSV1', 'TSV2'})
+        self.assertEqual(plan.solver_info['priority_sum'], 7)
+        self.assertEqual(plan.solver_info['weighted_reliability'], 2.8)
 
     def test_current_gate_and_route_choice(self):
         self.add('AD')

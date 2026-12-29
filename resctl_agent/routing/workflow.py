@@ -1,4 +1,5 @@
 """LangGraph orchestration for protected and fallback routing."""
+from collections import deque
 from ..data_class import RoutingState
 from threading import Event
 from .fallback_planner import FallbackPlanner
@@ -13,6 +14,7 @@ class RoutingWorkflow:
 
     def __init__(self, client: JsonTransport | None = None):
         self.client = client
+        self.install_samples = deque(maxlen=31)  # 随本场资源控制进程重启而清空。
         self.stopping = Event()
         self.interrupt = Event()
         self.graph = self._build_graph()
@@ -23,13 +25,14 @@ class RoutingWorkflow:
         ).compute(state)
 
     def _route_planner(self, state: RoutingGraphState) -> dict:
-        return RoutePlanner(state["link_res"]).plan(state)
+        return RoutePlanner(state["link_res"], install_samples=self.install_samples).plan(state)
 
     def _fallback_planner(self, state: RoutingGraphState) -> dict:
         return FallbackPlanner().plan(state)
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
-        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set)
+        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
+                                  install_samples=self.install_samples)
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
         if state["planning_result"].rejected:

@@ -1,12 +1,15 @@
-"""Maximize priority-weighted availability and break equal scores using continuity.
+"""Compare capacity-feasible plans using the configured fourth-step objectives.
 
 Link bandwidth is the residual capacity available before this planning batch.
 """
 from itertools import combinations
 from math import fsum, prod
+from statistics import median
 
 from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
 from .dynamic_reliability import DynamicReliability
+from .routing_policy import RoutingPolicy
+from .plan_comparison import PlanComparison
 
 
 # Step 4 only. Scenario assumptions, not observed uptime or official scoring rules.
@@ -29,7 +32,13 @@ def _static_margin(qos, target):
 class RoutePlanner:
     """Select protected routes using the supplied snapshot, without I/O."""
 
-    def __init__(self, link_res):
+    def __init__(self, link_res, *, policy=None, install_samples=()):
+        self.policy = policy or RoutingPolicy.from_env()
+        # 仅读取本轮开始前的样本。服务器确认间隔是成本代理，无法观测实际中断。
+        samples = tuple(install_samples)
+        self.sample_count = len(samples)
+        self.switch_s = median(samples) if self.sample_count >= 3 else self.policy.switch_fallback_s
+        self.switch_fraction = min(1.0, self.switch_s / self.policy.horizon_s)
         self.capacity = {rid: max(0, value) for rid, value in link_res.items()}
 
     def plan(self, state: RoutingState) -> dict:
@@ -64,12 +73,19 @@ class RoutePlanner:
                     for lid, load in max_load.items()}
         contested = {lid for lid, p in pressure.items() if p > 1}
 
-        dynamic = DynamicReliability(history, topology, capacity, max_load)
+        dynamic = DynamicReliability(history, topology, capacity, max_load, policy=self.policy)
         if not dynamic.duration:
             margins = {(sid, path.link_ids): _static_margin(path.qos, c.service.requirement)
                        for sid, c in active.items() for path in c.paths}
 
         duration = dynamic.duration
+        comparison = PlanComparison(self.policy, duration)
+        min_good_us = self.policy.continuity_min_good_s * 1_000_000
+        # 原路通过本轮候选检查才可能主动换路。原路失效或首次分配时直接恢复。
+        previous = {sid: tuple(c.service.paths) for sid, c in active.items() if c.service.paths}
+        keep = {sid: path for sid, old in previous.items() for path in active[sid].paths
+                if path.link_ids == old and all(active[sid].service.requirement.bandwidth_bps
+                                                <= capacity[rid] for rid in path.resource_ids)}
 
         def objective(chosen, scores=None, details=None, *, loads=None, peak_usage=None):
             if loads is None:
@@ -79,21 +95,25 @@ class RoutePlanner:
                          for lid, load in loads.items()}
                 peak_usage = max(usage.values(), default=0.0)
             weighted = []
-            weighted_us = continuity = 0
-            changes = 0
+            weighted_us = 0
+            continuity = []
+            changes = switched_priority = 0
             recovered_priority = 0
             for sid, path in chosen.items():
                 service = active[sid].service
                 if duration:
                     stats = dynamic.statistics(service, path, loads)
-                    # 所有候选方案共享 T。直接比较整数分子，避免微秒差异被舍入。
-                    weighted_us += service.priority * stats.good_us
-                    continuity += service.priority * stats.sum_good_squared
-                    # 刚恢复的路径历史可能全为零。主分相同时优先保留这些可行业务。
-                    if stats.good_us == 0:
+                    # 同一轮统一采用 T × R。关闭衰减时保留原来的整数比较。
+                    if dynamic.decay:
+                        weighted.append(service.priority * stats.effective_us)
+                    else:
+                        weighted_us += service.priority * stats.good_us
+                    continuity.append(service.priority * stats.supported_continuity(min_good_us))
+                    # 刚恢复的路径历史可能全为零。综合分与可靠性相同时优先保留这些可行业务。
+                    if stats.effective_us == 0:
                         recovered_priority += service.priority
                     if scores is not None:
-                        scores[sid] = stats.good_us / duration
+                        scores[sid] = stats.effective_us / duration
                         details[sid] = stats.report(duration)
                 else:
                     peak = max((usage[lid] for lid in path.resource_ids), default=0.0)
@@ -103,20 +123,51 @@ class RoutePlanner:
                     if scores is not None:
                         scores[sid] = reliability
                     weighted.append(service.priority * reliability)
-                changes += int(bool(service.paths) and tuple(service.paths) != path.link_ids)
-            main = weighted_us if duration else round(fsum(weighted), 12)
-            return (main, recovered_priority, continuity, -peak_usage,
-                    -changes, -fsum(p.resource_cost for p in chosen.values()))
+                if sid in previous and previous[sid] != path.link_ids:
+                    changes += 1
+                    if sid in keep:
+                        switched_priority += service.priority
+            if duration:
+                main = fsum(weighted) if dynamic.decay else weighted_us
+            else:
+                main = round(fsum(weighted), 12)
+            return (main, recovered_priority, fsum(continuity), -peak_usage,
+                    -changes, -fsum(p.resource_cost for p in chosen.values()),
+                    switched_priority * self.switch_fraction)
+
+        def consider(chosen, key=None):
+            priority = sum(active[s].service.priority for s in chosen)
+            if priority < comparison.priority:
+                return
+            comparison.offer(chosen, objective(chosen) if key is None else key, priority)
 
         def metrics(chosen, upper):
             # Keep the original priority fields in raw priority units.
             total = sum(active[s].service.priority for s in chosen)
             scores, details = {}, {}
-            main, _, continuous, neg_peak, neg_changes, _ = objective(chosen, scores, details)
+            loads = loads_of(chosen)
+            main, _, continuous, neg_peak, neg_changes, _, penalty = objective(chosen, scores, details, loads=loads)
             weighted = round(main / duration, 12) if duration else main
-            return {'priority_sum': total, 'priority_upper_bound': upper,
+            raw = {sid: data['good_us'] / duration for sid, data in details.items()}
+            charged = sorted(sid for sid, path in chosen.items()
+                             if sid in keep and path.link_ids != previous[sid])
+            return {**comparison.report(),
+                    'switch_estimate_s': self.switch_s,
+                    'switch_estimate_source': 'server_median' if self.sample_count >= 3 else 'fallback',
+                    'switch_sample_count': self.sample_count,
+                    'switch_horizon_s': self.policy.horizon_s,
+                    'switch_penalty': penalty, 'switch_charged_services': charged,
+                    'net_reliability': main / (duration or 1) - penalty,
+                    'continuity_min_good_s': self.policy.continuity_min_good_s,
+                    'scored_continuity_by_service': {
+                        sid: dynamic.statistics(active[sid].service, chosen[sid], loads).supported_continuity(min_good_us)
+                        for sid in details},
+                    'half_life_s': self.policy.half_life_s,
+                    'decay_active': dynamic.decay is not None,
+                    'raw_reliability_by_service': raw,
+                    'priority_sum': total, 'priority_upper_bound': upper,
                     'history_by_service': details,
-                    'weighted_continuity': continuous / (duration * duration) if duration else None,
+                    'weighted_continuity': continuous if duration else None,
                     'reliability_model': 'dynamic' if dynamic.duration else 'fixed',
                     'history_duration_us': dynamic.duration, 'history_fallback': dynamic.reason,
                     'reliability_by_service': scores,
@@ -140,14 +191,14 @@ class RoutePlanner:
             )
 
         def add(chosen, sid, mode=0):
-            loads = loads_of(chosen)
             c = active[sid]
+            if c.service.priority <= 0:
+                return chosen
+            loads = loads_of(chosen)
             for path in path_orders[sid][mode]:
                 if all(loads.get(lid, 0) + c.service.requirement.bandwidth_bps <= capacity[lid]
                        for lid in path.resource_ids):
-                    trial = {**chosen, sid: path}
-                    if objective(trial) > objective(chosen):
-                        return trial
+                    return {**chosen, sid: path}
             return chosen
 
         def demand(sid):
@@ -172,12 +223,8 @@ class RoutePlanner:
             best = {sid: max(((key, p) for key, p in paths if -key[3] <= peak),
                              key=lambda item: item[0][4:])[1]
                     for sid, paths in choices.items()}
-            return best, {'method': 'independent_capacity_safe_optimum',
-                          'status': 'optimal_within_candidate_set',
-                          'candidate_count': sum(len(c.paths) for c in candidates),
-                          'contested_link_count': 0,
-                          **metrics(best, sum(c.service.priority for c in active.values())),
-                          'secondary_objectives_optimal': True}
+            # 独立最优组合只提供起点，容差由所有业务共用。
+            consider(best)
 
         orders = [
             sorted(active, key=lambda s: (-active[s].service.priority, len(active[s].paths), demand(s), s)),
@@ -185,14 +232,29 @@ class RoutePlanner:
             sorted(active, key=lambda s: (len(active[s].paths), -active[s].service.priority, s)),
             sorted(active, key=lambda s: (demand(s), -active[s].service.priority, s)),
         ]
-        best = {}
+        consider({})
+        # 增加原路方案作为对照，防止启发式的八个起点都漏掉“保持不动”。
+        # 联合超载时按优先级保留可行子集，再用原排序补齐。
+        if keep:
+            incumbent, occupied = {}, {}
+            for sid in orders[0]:
+                if sid not in keep or active[sid].service.priority <= 0:
+                    continue
+                resources = keep[sid].resource_ids
+                if all(occupied.get(lid, 0) + demand(sid) <= capacity[lid] for lid in resources):
+                    incumbent[sid] = keep[sid]
+                    for lid in resources:
+                        occupied[lid] = occupied.get(lid, 0) + demand(sid)
+            for sid in orders[0]:
+                if sid not in incumbent:
+                    incumbent = add(incumbent, sid)
+            consider(incumbent)
         for order in orders:
             for mode in range(len(next(iter(path_orders.values()), ()))):
                 chosen = {}
                 for sid in order:
                     chosen = add(chosen, sid, mode)
-                if objective(chosen) > objective(best):
-                    best = chosen
+                consider(chosen)
 
         # Compare work estimates derived entirely from this input. Small search spaces
         # are cheaper to solve exactly than to inspect all local-exchange neighbours.
@@ -207,13 +269,10 @@ class RoutePlanner:
                 suffix[i] = suffix[i+1] + active[order[i]].service.priority
 
             def search(i, priority):
-                nonlocal best
-                # 动态模式比较的是优先级乘以合格微秒数，上界需按相同单位计算。
-                if (priority + suffix[i]) * (duration or 1) < objective(best)[0]:
+                if comparison.can_prune(priority + suffix[i]):
                     return
                 if i == len(order):
-                    if objective(chosen) > objective(best):
-                        best = dict(chosen)
+                    consider(chosen)
                     return
                 sid = order[i]
                 for path in path_orders[sid][0]:
@@ -228,6 +287,7 @@ class RoutePlanner:
                         loads[lid] -= demand(sid)
                 search(i+1, priority)
             search(0, 0)
+            best = comparison.best
             return best, {'method': 'input_cost_selected_exact_search',
                           'status': 'optimal_within_candidate_set',
                           'candidate_count': candidate_count, 'estimated_combinations': combinations_count,
@@ -235,11 +295,10 @@ class RoutePlanner:
                           **metrics(best, suffix[0]),
                           'secondary_objectives_optimal': True}
 
-        # Strict objective improvement guarantees termination on the finite candidate set.
+        # 仅当优先级、同级 F 基准或门槛内排序严格提升时，才可能切换局部起点。
         moves = 0
         while True:
-            improved = best
-            improved_key = objective(best)
+            best = comparison.best
             # Re-route existing services and refill freed capacity; also try a single eviction.
             for removed in [None] + sorted(best):
                 base = {s: p for s, p in best.items() if s != removed}
@@ -270,21 +329,23 @@ class RoutePlanner:
                                 key = objective(trial, loads=trial_loads, peak_usage=peak)
                             else:
                                 key = objective(trial)
-                            if key > improved_key:
-                                improved, improved_key = trial, key
+                            consider(trial, key)
                     continue
+                # 有其他被拒业务时，也单独评估能否回到原路。
+                if removed in keep and keep[removed] is not best[removed]:
+                    trial = {**base, removed: keep[removed]}
+                    if all(load <= capacity[lid] for lid, load in loads_of(trial).items()):
+                        consider(trial)
                 for order in orders:
                     for mode in range(len(next(iter(path_orders.values()), ()))):
                         trial = base
                         for sid in order:
                             if sid in pending:
-                                  trial = add(trial, sid, mode)
-                        if (key := objective(trial)) > improved_key:
-                            improved, improved_key = trial, key
+                                trial = add(trial, sid, mode)
+                        consider(trial)
                 # Explicit two-for-one exchanges avoid greedy density/priority traps.
                 rejected = [s for s in pending if s != removed]
                 for first, second in combinations(rejected, 2):
-                    # A lower raw priority can still win after reliability weighting.
                     for p1 in path_orders[first][0]:
                         trial = {**base, first: p1}
                         if any(v > capacity[lid] for lid, v in loads_of(trial).items()):
@@ -294,11 +355,9 @@ class RoutePlanner:
                             continue
                         if removed is not None:
                             trial = add(trial, removed)
-                        if (key := objective(trial)) > improved_key:
-                            improved, improved_key = trial, key
-            if objective(improved) <= objective(best):
+                        consider(trial)
+            if comparison.best is best:
                 break
-            best = improved
             moves += 1
 
         # A valid input-derived upper bound: compulsory link overload forces priority loss.

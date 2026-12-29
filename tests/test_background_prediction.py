@@ -129,6 +129,16 @@ class BackgroundTest(unittest.TestCase):
         self.update(report('TSV1'), actual=['AC','CD'])
         self.notify.assert_called_once_with()
 
+    def test_correct_misprediction_without_measured_qos(self):
+        # 预测经 C 绕行，测试业务选择 E。真实背景改走 E 后，测试业务必须离开 E。
+        self.update(link('AB'))
+        self.assertEqual(self.plan(), ('AE', 'ED'))
+        self.budget.services['TSV1'].paths = ['AE', 'ED']
+        self.update(report(), actual=['AE', 'ED'])
+        self.notify.assert_called_once_with()
+        self.assertIsNone(self.tsv['TSV1'].qos_meet)
+        self.assertEqual(self.plan(), ('AC', 'CD'))
+
     def test_empty_report(self):
         self.update(link('AB'))
         self.assertEqual(self.update(report())['pos-AC'],100)

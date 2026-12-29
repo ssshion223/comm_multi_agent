@@ -1,6 +1,8 @@
 """按当前方案回放本场历史。在同一时段检查全路径，保留故障的相关性。"""
-from math import hypot, isfinite
+from math import exp, expm1, fsum, hypot, isfinite, log
 from typing import NamedTuple
+
+from .routing_policy import RoutingPolicy
 
 
 class PathHistory(NamedTuple):
@@ -10,21 +12,54 @@ class PathHistory(NamedTuple):
     bad_intervals: int
     longest_bad_us: int
     current_good_us: int
+    decayed_us: float | None = None  # 归一化为 T × R，原合格时长保持不变
+
+    @property
+    def effective_us(self):
+        return self.good_us if self.decayed_us is None else self.decayed_us
+
+    @property
+    def continuity(self):
+        # 条件为两个采样点都落在合格时间内。全程不合格时没有连续性证据。
+        return self.sum_good_squared / self.good_us**2 if self.good_us else 0.0
+
+    def supported_continuity(self, min_good_us):
+        if self.good_us >= min_good_us:
+            return self.continuity
+        return self.continuity * (self.good_us / min_good_us)
 
     def report(self, duration):
         return dict(good_us=self.good_us, bad_us=duration-self.good_us,
                     bad_intervals=self.bad_intervals, longest_bad_us=self.longest_bad_us,
                     current_good_us=self.current_good_us,
-                    continuity=self.sum_good_squared / (duration * duration))
+                    continuity=self.continuity)
 
 
-def summarize_intervals(duration, failed):
+class DecayWeights:
+    """每个合格段 [a,b) 的指数积分占整个观测期积分的比例。"""
+
+    def __init__(self, duration, half_life_s):
+        self.duration = duration
+        self.rate = (log(2) / 1_000_000) / half_life_s
+        self.normalizer = -expm1(-self.rate * duration)
+        self.ends = {duration: 1.0}
+
+    def fraction(self, a, b):
+        if b not in self.ends:
+            self.ends[b] = exp(-self.rate * (self.duration - b))
+        return self.ends[b] * (-expm1(-self.rate * (b - a)) / self.normalizer)
+
+
+def summarize_intervals(duration, failed, decay=None):
     """计算不合格区间的并集及连续合格段长度。相邻故障之间没有合格时间。"""
     good = squared = count = longest = end = 0
+    pieces = [] if decay else None
     begin = None
     for a, b in sorted(failed):
         if begin is None or a > end:
             gap = a - end
+            if decay and gap:
+                pieces.append(decay.fraction(end, a))
             good += gap
             squared += gap * gap
             begin = a
@@ -32,7 +67,12 @@ def summarize_intervals(duration, failed):
         end = max(end, b)
         longest = max(longest, end - begin)
     tail = duration - end
-    return PathHistory(good + tail, squared + tail * tail, count, longest, tail)
+    effective = None
+    if decay:
+        if tail:
+            pieces.append(decay.fraction(end, duration))
+        effective = min(1.0, fsum(pieces)) * duration
+    return PathHistory(good + tail, squared + tail * tail, count, longest, tail, effective)
 
 
 def _time(value):
@@ -79,7 +119,8 @@ def _meets(rows, target):
 
 class DynamicReliability:
     """缓存只在一次规划内有效。缺少历史或历史不完整时整轮回退。"""
-    def __init__(self, history, topology, capacity, max_load=None):
+    def __init__(self, history, topology, capacity, max_load=None, *, policy=None):
+        self.decay = None
         self.duration = 0
         self.reason = "no_history"
         self.profiles = {}
@@ -93,6 +134,9 @@ class DynamicReliability:
             self.reason = "invalid_history"
             return
         self.reason = None
+        half_life = (policy or RoutingPolicy.from_env()).half_life_s
+        if half_life:
+            self.decay = DecayWeights(self.duration, half_life)
         # 当前方案的单向负载不会大于所有候选使用者的总需求或当前容量。
         # 忽略历史上高于该上界的带宽变化，不影响任何可行方案的评分。
         for lid, edge in topology.links.items():
@@ -155,7 +199,7 @@ class DynamicReliability:
                 else:
                     shared.setdefault(rid, []).append((start, end, limit))
         if not shared:
-            return summarize_intervals(self.duration, failed)
+            return summarize_intervals(self.duration, failed, self.decay)
         return failed, shared, {}
 
     def statistics(self, service, path, loads):
@@ -173,9 +217,9 @@ class DynamicReliability:
             for rid, intervals in shared.items():
                 load = loads[rid]
                 failed.extend((a, b) for a, b, limit in intervals if load > limit)
-            cache[demand] = summarize_intervals(self.duration, failed)
+            cache[demand] = summarize_intervals(self.duration, failed, self.decay)
         return cache[demand]
 
     def score(self, service, path, loads):
         """兼容第一版对单条路径的查询。"""
-        return self.statistics(service, path, loads).good_us / self.duration
+        return self.statistics(service, path, loads).effective_us / self.duration
