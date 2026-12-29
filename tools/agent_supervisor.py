@@ -16,6 +16,9 @@ async def supervise(module):
     restart = asyncio.Event()
     pending = None
     generation = ""
+    if hasattr(signal, "SIGHUP"):
+        # run_nolog.sh backgrounds these supervisors without nohup.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
 

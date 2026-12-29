@@ -38,6 +38,10 @@ def main():
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+    if hasattr(signal, "SIGHUP"):
+        # run_nolog.sh/single_run.sh start this in the background without
+        # nohup; keep the agents alive if their parent shell/session exits.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     for role in ROLES:
         start(role)
