@@ -1,5 +1,6 @@
 """Routing graph submission node and transport adapter."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 from uuid import uuid4
@@ -23,14 +24,62 @@ class JsonTransport(Protocol):
     def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
 
 
+class InstallationGate:
+    """One outstanding confirmation per workflow. Only the batch thread changes pending."""
+    def __init__(self):
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='route-confirm')
+        self.pending = None
+        self.retry_after = {}
+
+    def start(self, owner, sid, path, receipt, should_stop):
+        if self.pending is not None:
+            raise RuntimeError('Previous installation still pending')
+        self.pending = (owner, sid, path, receipt)
+        self.future = self.worker.submit(owner._wait_installed, sid, path, receipt, should_stop)
+
+    def collect(self, should_interrupt, should_stop):
+        owner, sid, path, receipt = self.pending
+        started = time.monotonic()
+        if self.future is None:
+            self.future = self.worker.submit(owner._wait_installed, sid, path, receipt, should_stop)
+        while not self.future.done():
+            if should_interrupt() or should_stop():
+                logging.info('Installation carried forward: service=%s request=%s waited=%.3fs',
+                             sid, owner.request_ids[sid], time.monotonic() - started)
+                return False
+            wait([self.future], timeout=0.05)
+        try:
+            result = self.future.result()
+        except Exception:
+            logging.exception('Installation confirmation failed for %s', sid)
+            result = False
+        logging.info('Installation gate: service=%s result=%s wait=%.3fs',
+                     sid, result, time.monotonic() - started)
+        if result is False and not owner.submission_stop_code and not should_stop() and not owner.disappeared:
+            # Unknown outcome: keep the gate closed, recheck on the next batch.
+            self.future = None
+        else:
+            self.pending = None
+            if result:
+                _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+            else:
+                _ACCEPTED_PATHS.pop(sid, None)
+                if result is None:
+                    self.retry_after[sid] = time.monotonic() + _RETRY_DELAY
+        return result
+
+
 class RouteSubmitter:
     """Submit routes through a caller transport or the configured simulator.
 
     Stop the batch if installation of an accepted or uncertain POST cannot be confirmed.
     Retry a confirmed mismatch once at the end of the batch with a fresh ID.
     """
-    def __init__(self, client: JsonTransport):
+    def __init__(self, client: JsonTransport, gate=None):
         self.client = client
+        self.gate = gate
+        self.actual_links = None
+        self.disappeared = False
         self.receipts: dict[str, dict] = {}
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
@@ -92,6 +141,12 @@ class RouteSubmitter:
         self.receipts[service.service_id] = response
         return response
 
+    def _confirm(self, sid, path, receipt, should_stop, should_interrupt):
+        if self.gate is None:
+            return self._wait_installed(sid, path, receipt, should_stop)
+        self.gate.start(self, sid, path, receipt, should_stop)
+        return self.gate.collect(should_interrupt, should_stop)
+
     def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False) -> bool | None:
         """True for installed, None for a confirmed mismatch, False to stop the batch."""
         expected_id = (receipt.get('data') or {}).get('pathId')
@@ -123,6 +178,7 @@ class RouteSubmitter:
             if response.get('code') == 0:
                 links = tuple(segment['id'] for segment in data.get('segments', [])
                               if segment.get('type') == 'link')
+                self.actual_links = links
                 if (expected_id is None or data.get('pathId') == expected_id) and links == tuple(path.link_ids):
                     logging.info('Path installed: service=%s pathId=%s elapsed=%.3fs',
                                  service_id, expected_id, time.monotonic() - started)
@@ -135,6 +191,7 @@ class RouteSubmitter:
                                 service_id, expected_id, data.get('pathId'), links)
                 return None
             if response.get('code') == 1003:
+                self.disappeared = True
                 logging.warning('Stopping submissions: service %s disappeared: %s',
                                 service_id, response)
                 return False
@@ -241,6 +298,13 @@ class RouteSubmitter:
                 continue
             if not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
                 break
+            if self.gate:
+                # A mismatch may have been observed in a different planning batch.
+                while (remaining := self.gate.retry_after.get(sid, 0) - time.monotonic()) > 0:
+                    if should_stop() or should_interrupt():
+                        return dict(self.receipts)
+                    time.sleep(min(remaining, 0.1))
+                self.gate.retry_after.pop(sid, None)
             try:
                 if should_stop() or should_interrupt():
                     break
@@ -248,8 +312,11 @@ class RouteSubmitter:
                              'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
                              by_id[sid].qos_meet, work[sid], path.link_ids)
                 request_id = None if retry_at is not None else (request_ids or {}).get(sid)
+                started = time.monotonic()
                 response = self._submit(by_id[sid], path, request_id=request_id)
                 code = response.get('code')
+                logging.info('Route POST: service=%s request=%s event_priority=%s code=%s elapsed=%.3fs',
+                             sid, self.request_ids[sid], event_priority, code, time.monotonic() - started)
                 if code == 0:
                     related.clear()
                 if code == 2003:
@@ -259,7 +326,7 @@ class RouteSubmitter:
                     self.submission_stop_code = code
                     break
                 if sid in self.receipts:
-                    installed = self._wait_installed(sid, path, response, should_stop)
+                    installed = self._confirm(sid, path, response, should_stop, should_interrupt)
                     if not installed:
                         self.receipts.pop(sid, None)
                         _ACCEPTED_PATHS.pop(sid, None)
@@ -279,7 +346,7 @@ class RouteSubmitter:
                              or error.response.status_code >= 500)):
                     # Never issue another POST while the outcome of this POST is unknown.
                     logging.warning('Confirming POST with unknown outcome for %s', sid)
-                    if not self._wait_installed(sid, path, {}, should_stop):
+                    if not self._confirm(sid, path, {}, should_stop, should_interrupt):
                         _ACCEPTED_PATHS.pop(sid, None)
                         break
                     _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
@@ -289,7 +356,7 @@ class RouteSubmitter:
 
     @classmethod
     def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
-            should_interrupt=lambda: False) -> dict:
+            should_interrupt=lambda: False, gate=None) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -298,7 +365,7 @@ class RouteSubmitter:
         else:
             owned = False
         try:
-            submitter = cls(client)
+            submitter = cls(client, gate)
             receipts = submitter._submit_result(
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],

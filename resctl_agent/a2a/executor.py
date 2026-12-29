@@ -34,6 +34,7 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 if self.active:
                     await asyncio.gather(*(asyncio.shield(task) for task in tuple(self.active)),
                                          return_exceptions=True)
+                await asyncio.to_thread(self.resctl_agent.routing_workflow.close)
                 await request_restart(value)
                 return {"status": "accept"}
             if not isinstance(request, dict) or request.get("type") != "PLAN_PATH":

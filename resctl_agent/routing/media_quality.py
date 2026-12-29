@@ -1,3 +1,6 @@
+SWITCH_LOSS = {'video': 0.05, 'voice': 0.05, 'image': 0.03}
+
+
 def media_quality(service, path):
     """Static proxy, not measured receiver MOS."""
     q, req = path.qos, service.requirement

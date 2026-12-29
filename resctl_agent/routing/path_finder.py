@@ -142,5 +142,30 @@ class PathFinder:
                             extended = self._extend(q, t.directed_qos(lid, current, neighbor, self.link_res))
                             if self._feasible(extended, service.requirement):
                                 stack.append((phase, nodes + (neighbor,), links + (lid,), extended))
+        current = found.get(tuple(service.paths)) or self._current_path(service)
         paths = sorted(found.values(), key=lambda p: (-p.score, p.resource_cost, p.link_ids))
-        return CandidateResult(service, paths)
+        return CandidateResult(service, paths, current)
+
+    def _current_path(self, service):
+        """Validate an installed path even when cluster search did not enumerate it."""
+        t = self.topology
+        nodes, resources = [service.src_node_id], []
+        q = QoS(0, 0, math.inf, 0, 0)
+        for lid in service.paths:
+            edge = t.links.get(lid)
+            if not edge or not edge.up or not allowed_link(t, service, lid):
+                return None
+            src = nodes[-1]
+            if src not in (edge.src_node_id, edge.dst_node_id):
+                return None
+            dst = edge.dst_node_id if src == edge.src_node_id else edge.src_node_id
+            if dst in nodes or not t.nodes[dst].online:
+                return None
+            resources.append(t.directed_key(lid, src, dst))
+            nodes.append(dst)
+            q = self._extend(q, edge.link_qos)
+        req = service.requirement
+        if not resources or nodes[-1] != service.dst_node_id or not self._feasible(q, req):
+            return None
+        return CandidatePath(tuple(nodes), tuple(service.paths), q, self._score(q, req),
+                             req.bandwidth_bps * len(resources), tuple(resources))

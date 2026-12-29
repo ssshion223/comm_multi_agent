@@ -106,6 +106,7 @@ class CandidatePath:
 class CandidateResult:
     service: Service
     paths: list[CandidatePath]
+    current: CandidatePath | None = None  # Static admission, including fallback.
 
 
 @dataclass

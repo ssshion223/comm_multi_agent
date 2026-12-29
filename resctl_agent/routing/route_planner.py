@@ -7,7 +7,7 @@ from itertools import combinations
 from math import fsum, prod
 
 from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
-from .media_quality import media_quality
+from .media_quality import media_quality, SWITCH_LOSS
 
 
 class RoutePlanner:
@@ -25,6 +25,21 @@ class RoutePlanner:
 
     def _plan(self, candidates: list[CandidateResult]) -> PlanningResult:
         best, info = self._select_routes(candidates)
+        # Keep the previous solution as a floor if extra paths change greedy orders.
+        updated = []
+        expanded = False
+        for c in candidates:
+            p = c.current
+            if (p and p not in c.paths and
+                    all(self.capacity[r] >= c.service.requirement.bandwidth_bps for r in p.resource_ids)):
+                c = CandidateResult(c.service, [*c.paths, p], p)
+                expanded = True
+            updated.append(c)
+        if expanded:
+            candidates = updated
+            trial, details = self._select_routes(candidates)
+            if details['priority_sum'] >= info['priority_sum']:
+                best, info = trial, details
         if best:
             best, info = self._media_pass(candidates, best, info)
         else:
@@ -232,15 +247,21 @@ class RoutePlanner:
         pressure = {l: b / self.capacity[l] for l, b in pressure.items()
                     if b > self.capacity[l] > 0}
         contested = pressure.keys()
+        current = {sid: tuple(c.service.paths) for sid, c in active.items()
+                   if c.current or any(p.link_ids == tuple(c.service.paths) for p in c.paths)}
         quality = {id(p): media_quality(c.service, p) for c in active.values() for p in c.paths}
+        adjusted = {id(p): quality[id(p)] - (SWITCH_LOSS.get(c.service.service_type, 0)
+                    if sid in current and current[sid] != p.link_ids else 0)
+                    for sid, c in active.items() for p in c.paths}
 
         def value(sid, path):
             s = active[sid].service
-            return s.priority * (1 if s.service_type == 'data' else 0.7 + 0.3 * quality[id(path)])
+            return s.priority * (1 if s.service_type == 'data' else 0.7 + 0.3 * adjusted[id(path)])
 
         def objective(chosen):
             return (sum(active[s].service.priority for s in chosen),
                     fsum(value(s, p) for s, p in chosen.items()),
+                    -sum(current.get(s) != p.link_ids for s, p in chosen.items()),
                     -fsum(p.resource_cost for p in chosen.values()))
 
         path_orders = {}
@@ -262,6 +283,7 @@ class RoutePlanner:
                     sum(pressure[lid] for lid in p.resource_ids if lid in contested),
                     -quality[id(p)], p.resource_cost, p.link_ids != old, p.link_ids)),
                 sorted(c.paths, key=lambda p: (p.resource_cost, -quality[id(p)], p.link_ids != old, p.link_ids)),
+                sorted(c.paths, key=lambda p: (p.link_ids != old, -adjusted[id(p)], p.resource_cost, p.link_ids)),
             )
 
         priority = sorted(active, key=lambda s: (-active[s].service.priority, len(active[s].paths), demand(s), s))
@@ -272,18 +294,19 @@ class RoutePlanner:
             ('priority/legacy-cost', priority, 0), ('priority/pressure', priority, 2),
             ('priority/media', priority, 1), ('value-density/cost', density_order, 3),
             ('value-density/pressure', density_order, 2), ('scarcity/pressure', scarce, 2),
-            ('scarcity/media', scarce, 1), ('regret/media', gains, 1)]
+            ('scarcity/media', scarce, 1), ('regret/media', gains, 1),
+            ('current-path-first', sorted(priority, key=lambda s: s not in current), 4)]
         budget = sum(p.resource_cost for p in baseline.values()) * 1.03
 
         def allowed(sid, path):
             old = baseline.get(sid)
-            if old is None or path == old:
+            if old is None or path == old or path.link_ids == current.get(sid):
                 return True
             gain = quality[id(path)] - quality[id(old)]
             extra = len(path.link_ids) - len(old.link_ids)
             if extra > 2 or (extra > 0 and gain < 0.03):
                 return False
-            return old.link_ids != tuple(active[sid].service.paths) or gain >= 0.05
+            return True
 
         def fits(path, sid, loads):
             return all(loads.get(l, 0) + demand(sid) <= self.capacity[l] for l in path.resource_ids)
@@ -301,15 +324,15 @@ class RoutePlanner:
                         chosen[sid] = path
                         reserve(path, demand(sid), loads)
                         break
-            if baseline.keys() <= chosen.keys() and -objective(chosen)[2] <= budget:
+            if baseline.keys() <= chosen.keys() and -objective(chosen)[-1] <= budget:
                 seeds[name] = chosen
         seeds['baseline'] = baseline
         # Avoid changing routes on a tie with the protected baseline.
         winner = max(seeds, key=lambda n: (objective(seeds[n]), n == 'baseline'))
         best = dict(seeds[winner])
         ties = [n for n in seeds if objective(seeds[n]) == objective(best)]
-        logging.info('Route initial combination=%s ties=%s eligible=%d/8 plus baseline',
-                     winner, ties, len(seeds) - 1)
+        logging.info('Route initial combination=%s ties=%s eligible=%d/%d plus baseline',
+                     winner, ties, len(seeds) - 1, len(starts))
 
         # One pass, without evicting any protected service.
         loads = {}
@@ -321,9 +344,11 @@ class RoutePlanner:
                 continue
             old = best[sid]
             reserve(old, -demand(sid), loads)
-            for path in path_orders[sid][1]:
+            def rank(p):
+                return (adjusted[id(p)], p.link_ids == current.get(sid), -p.resource_cost)
+            for path in sorted(active[sid].paths, key=rank, reverse=True):
                 delta = cost + path.resource_cost - old.resource_cost
-                if quality[id(path)] <= quality[id(old)]:
+                if rank(path) <= rank(old):
                     break
                 if delta <= budget and allowed(sid, path) and fits(path, sid, loads):
                     best[sid] = path
