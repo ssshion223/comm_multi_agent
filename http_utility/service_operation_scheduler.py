@@ -11,6 +11,7 @@ from .service_cache_gate import ServiceCacheRefreshing
 PROBE_HTTP_TIMEOUT = 100.0
 PROBE_SLOW_SECONDS = 0.8
 POST_WINDOW_SECONDS = 4.0
+FAST_PROBE_RETRY_DELAY = 0.05
 REFRESH_BACKOFFS = (0.5, 1.0, 2.0)
 
 UNKNOWN = "UNKNOWN"
@@ -31,7 +32,8 @@ class ServiceOperationScheduler:
       retained), or
     * one Resctl path submission (including installation confirmation).
 
-    A successful probe opens a four-second path-submission window. If a path
+    Only a successful probe that actually waited at least 0.8s confirms a
+    refresh and opens a four-second path-submission window. If a path
     installation outlives that window, the next probe waits for it to finish.
     """
 
@@ -256,19 +258,31 @@ class ServiceOperationScheduler:
                 if self._stop.is_set():
                     return
                 if result == "ready":
+                    if (
+                            elapsed is None
+                            or elapsed < PROBE_SLOW_SECONDS
+                    ):
+                        # A fast GET can be either a cache hit or the stale
+                        # response returned after it starts a background
+                        # refresh. Only a request that actually waited for a
+                        # busy refresh may open a POST window.
+                        self._backoff_index = 0
+                        self._state = PROBING
+                        self._condition.notify_all()
+                        self._stop.wait(FAST_PROBE_RETRY_DELAY)
+                        continue
                     self._backoff_index = 0
                     self._post_window_until = (
                         time.monotonic() + POST_WINDOW_SECONDS
                     )
                     self._state = POST_WINDOW
                     self._condition.notify_all()
-                    if elapsed is not None and elapsed >= PROBE_SLOW_SECONDS:
-                        logging.info(
-                            "Service cache probe waited %.3fs; open %.1fs "
-                            "POST window",
-                            elapsed,
-                            POST_WINDOW_SECONDS,
-                        )
+                    logging.info(
+                        "Service cache probe waited %.3fs; open %.1fs "
+                        "POST window",
+                        elapsed,
+                        POST_WINDOW_SECONDS,
+                    )
                 elif result == "rotate":
                     self._state = UNKNOWN
                     self._condition.notify_all()
