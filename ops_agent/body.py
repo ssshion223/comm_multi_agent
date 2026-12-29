@@ -11,9 +11,19 @@ from .report import ReportWorkflow
 from .report.worker import ReportWorker
 
 class OpsAgent:
-    def __init__(self, orchestrator_url: str):
+    def __init__(
+            self,
+            orchestrator_url: str | None = None,
+            *,
+            orchestrator_client=None,
+            sim_client=None,
+            notify_simulation_end: bool = False,
+    ):
         self.orchestrator_url = orchestrator_url
-        self.orchestrator_client = create_agent_client(self.orchestrator_url)
+        self.orchestrator_client = orchestrator_client
+        if self.orchestrator_client is None and orchestrator_url:
+            self.orchestrator_client = create_agent_client(orchestrator_url)
+        self.notify_simulation_end = notify_simulation_end
         self.orchestrator_connected = False
         self.orchestrator_needed = False
         self.event_available = None
@@ -21,9 +31,17 @@ class OpsAgent:
         self.switch_id = None
         self.report_event_queue = queue.Queue()
         self.report_job_queue = asyncio.Queue()
-        self.perception_workflow = PerceptionWorkflow(self.report_event_queue)
+        self.perception_workflow = PerceptionWorkflow(
+            self.report_event_queue,
+            sim_client=sim_client,
+        )
         self.report_workflow = ReportWorkflow()
         self.report_worker = ReportWorker(job_queue=self.report_job_queue, report_workflow=self.report_workflow)
+
+    def bind_orchestrator_client(self, client):
+        if self.orchestrator_client is not None:
+            raise RuntimeError("Orchestrator client is already configured")
+        self.orchestrator_client = client
 
     async def start(self):
         loop = asyncio.get_running_loop()
@@ -31,7 +49,7 @@ class OpsAgent:
         self.perception_workflow.link_budget_analyzer.on_qos_changed = (
             lambda: loop.call_soon_threadsafe(self._signal_events, True)
         )
-        if os.getenv("AGENT_CONTROL_SOCKET"):
+        if self.notify_simulation_end or os.getenv("AGENT_CONTROL_SOCKET"):
             self.perception_workflow.network_sensor.on_simulation_ended = (
                 lambda: loop.call_soon_threadsafe(self._signal_simulation_ended)
             )
@@ -47,7 +65,8 @@ class OpsAgent:
         self.report_worker.start()
 
     async def stop(self):
-        self.perception_workflow.link_budget_analyzer._qos_stop.set()
+        self.perception_workflow.link_budget_analyzer.stop_qos_retry()
+        self.perception_workflow.network_sensor.stop()
         await self.report_worker.stop()
 
         if self.notifier_task is not None:
@@ -57,7 +76,7 @@ class OpsAgent:
             except asyncio.CancelledError:
                 pass
 
-        if self.orchestrator_connected:
+        if self.orchestrator_client is not None and self.orchestrator_connected:
             await self.orchestrator_client.close()
 
     async def _notify_orchestrator(self):
@@ -69,6 +88,10 @@ class OpsAgent:
 
             try:
                 if needs_orchestrator or self.switch_id:
+                    if self.orchestrator_client is None:
+                        raise RuntimeError(
+                            "OpsAgent needs an orchestrator client to report events"
+                        )
                     if not self.orchestrator_connected:
                         await self.orchestrator_client.connect()
                         self.orchestrator_connected = True

@@ -10,10 +10,17 @@ DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
 DEFAULT_PORT = 9002
 
 def create_orchestrator_server(
-        orchestrator_agent: OrchestratorAgent,
+        orchestrator_agent: OrchestratorAgent | None = None,
         host: str = DEFAULT_HOST,
-        port: int = DEFAULT_PORT
+        port: int = DEFAULT_PORT,
+        executor=None,
 ):
+    if executor is None:
+        if orchestrator_agent is None:
+            raise ValueError("orchestrator_agent or executor is required")
+        executor = create_orchestrator_agent_executor(
+            orchestrator_agent=orchestrator_agent
+        )
     agent_card = create_agent_card(
         name="orchestrator_agent",
         description=(
@@ -64,9 +71,8 @@ def create_orchestrator_server(
             )
         ]
     )
-    agent_executor = create_orchestrator_agent_executor(orchestrator_agent=orchestrator_agent)
     return create_agent_server(
-        agent_executor=agent_executor,
+        agent_executor=executor,
         agent_card=agent_card,
         host=host,
         port=port

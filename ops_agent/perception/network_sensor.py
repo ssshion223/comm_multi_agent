@@ -1,7 +1,7 @@
 import json
 import logging
-import time
 import queue
+import threading
 from http_utility import SimClient
 from http_utility.sim_client import (
     SERVICE_DETAIL_TIMEOUT,
@@ -12,10 +12,12 @@ from threading import Thread
 from requests.exceptions import HTTPError
 # from ..data_class import Event, QoS, Service
 class NetworkSensor:
-    def __init__(self):
-        self.client = SimClient()
+    def __init__(self, client: SimClient | None = None):
+        self.client = client or SimClient()
+        self._owns_client = client is None
         self.ws = Path(__file__).resolve().parent.parent.parent
         self._thread: Thread | None = None
+        self._stop = threading.Event()
         self._cursor = 0
         self.missing_service_ids: set[str] = set()
         self.event_queue = queue.Queue()
@@ -110,6 +112,7 @@ class NetworkSensor:
             ) from error
 
     def start_event_poll(self):
+        self._stop.clear()
         self._thread = Thread(
             target=self.__run_event_loop,
             name="topo_net_sensor",
@@ -117,9 +120,17 @@ class NetworkSensor:
         )
         self._thread.start()
 
+    def stop(self):
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if self._owns_client:
+            self.client.close()
+
     def __run_event_loop(self):
         consecutive_stops = 0
-        while True:
+        while not self._stop.is_set():
             try:
                 try:
                     reply = self.client.get_json(
@@ -136,7 +147,7 @@ class NetworkSensor:
                     self.on_simulation_ended()
                     return
                 if reply["code"] != 0:
-                    time.sleep(0.2)
+                    self._stop.wait(0.2)
                     continue
                 response = reply["data"]
                 events = response["events"]
@@ -153,7 +164,7 @@ class NetworkSensor:
                 self._cursor = int(response["nextSinceTsUs"])
             except Exception:
                 consecutive_stops = 0
-            time.sleep(0.2)
+            self._stop.wait(0.2)
     def drain_events(self) -> list[dict]:
         events: list[dict] = []
         while True:

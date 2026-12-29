@@ -1,10 +1,20 @@
 import uvicorn
+from contextlib import contextmanager
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCard
 from starlette.applications import Starlette
+
+
+class _NoSignalUVicornServer(uvicorn.Server):
+    """Let the process launcher own signals when several apps share a loop."""
+
+    @contextmanager
+    def capture_signals(self):
+        yield
+
 
 class AgentServer:
     def __init__(self,
@@ -24,18 +34,32 @@ class AgentServer:
         self.app = Starlette(routes=routes)
         self.host = host
         self.port = port
+        self._server: uvicorn.Server | None = None
     def run(self):
         uvicorn.run(self.app,
                     host=self.host,
                     port=self.port)
 
-    async def run_async(self):
+    async def run_async(self, *, install_signal_handlers: bool = True):
         config = uvicorn.Config(
             app=self.app,
             host=self.host,
             port=self.port,
         )
-        await uvicorn.Server(config).serve()
+        server_class = (
+            uvicorn.Server if install_signal_handlers else _NoSignalUVicornServer
+        )
+        server = server_class(config)
+        self._server = server
+        try:
+            await server.serve()
+        finally:
+            self._server = None
+
+    def stop(self):
+        server = self._server
+        if server is not None:
+            server.should_exit = True
 
 
 def create_agent_server(

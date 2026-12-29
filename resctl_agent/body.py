@@ -28,4 +28,8 @@ class ResctlAgent:
     async def start_async(self, data: RoutingState) -> RoutingState:
         return await self.routing_workflow.routing_plan_async(data)
 
+    def stop(self):
+        self.routing_workflow.stopping.set()
+        self.routing_workflow.interrupt.set()
+
     plan = start

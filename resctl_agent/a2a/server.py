@@ -10,7 +10,16 @@ DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
 DEFAULT_PORT = 9003
 
 
-def create_resctl_server(resctl_agent: ResctlAgent, host=DEFAULT_HOST, port=DEFAULT_PORT):
+def create_resctl_server(
+        resctl_agent: ResctlAgent | None = None,
+        host=DEFAULT_HOST,
+        port=DEFAULT_PORT,
+        executor=None,
+):
+    if executor is None:
+        if resctl_agent is None:
+            raise ValueError("resctl_agent or executor is required")
+        executor = create_resctl_agent_executor(resctl_agent)
     card = create_agent_card(
         name="resctl_agent", description="Route planning, fallback and route submission.",
         url=resctl_url.rstrip("/") + "/" if host == "0.0.0.0" else f"http://{host}:{port}/",
@@ -21,7 +30,7 @@ def create_resctl_server(resctl_agent: ResctlAgent, host=DEFAULT_HOST, port=DEFA
             input_modes=["application/json"], output_modes=["application/json"],
             examples=['{"type":"PLAN_PATH","payload":{"opsSnapshot":{}}}'])])
     return create_agent_server(
-        agent_executor=create_resctl_agent_executor(resctl_agent),
+        agent_executor=executor,
         agent_card=card, host=host, port=port)
 
 

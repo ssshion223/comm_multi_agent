@@ -18,6 +18,11 @@ _CACHE_READY_TIMEOUT = 10.0
 _CACHE_WAIT_SLICE = 0.05
 
 
+def reset_runtime_state():
+    """Clear state that must not leak across an in-process generation reset."""
+    _ACCEPTED_PATHS.clear()
+
+
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
     def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...

@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 
@@ -9,9 +10,28 @@ from .data_class import InitializationError
 
 
 class OrchestratorAgent:
-    def __init__(self, ops_url: str, resctl_url: str):
-        self.ops_client = create_agent_client(ops_url)
-        self.resctl_client = create_agent_client(resctl_url)
+    def __init__(
+            self,
+            ops_url: str | None = None,
+            resctl_url: str | None = None,
+            *,
+            ops_client=None,
+            resctl_client=None,
+            manage_processes: bool = True,
+            on_scenario_end=None,
+    ):
+        if ops_client is None:
+            if not ops_url:
+                raise ValueError("ops_url or ops_client is required")
+            ops_client = create_agent_client(ops_url)
+        if resctl_client is None:
+            if not resctl_url:
+                raise ValueError("resctl_url or resctl_client is required")
+            resctl_client = create_agent_client(resctl_url)
+        self.ops_client = ops_client
+        self.resctl_client = resctl_client
+        self.manage_processes = manage_processes
+        self.on_scenario_end = on_scenario_end
         self.orchestrate_workflow = OrchestrateWorkflow(
             ops_client=self.ops_client, resctl_client=self.resctl_client
         )
@@ -71,7 +91,13 @@ class OrchestratorAgent:
             return {"status": "accept"}
         if self.switch_id is None:
             self.switch_id = value
-            self.switch_task = asyncio.create_task(self._switch_processes(value))
+            self.replan.set()
+            if self.manage_processes:
+                self.switch_task = asyncio.create_task(self._switch_processes(value))
+            elif self.on_scenario_end is not None:
+                result = self.on_scenario_end(value)
+                if inspect.isawaitable(result):
+                    self.switch_task = asyncio.create_task(result)
         return {"status": "accept"}
 
     async def _restart_peer(self, client, name, value):

@@ -1,7 +1,7 @@
 import json
 import logging
 from pathlib import Path
-from threading import RLock, Event, Thread
+from threading import RLock, Event, Thread, current_thread
 from copy import deepcopy
 
 from http_utility.sim_client import (
@@ -250,6 +250,12 @@ class LinkBudgetAnalyzer:
     def start_qos_retry(self, client):
         with self.services_lock:
             self._start_qos_retry_locked(client)
+
+    def stop_qos_retry(self):
+        self._qos_stop.set()
+        thread = self._qos_thread
+        if thread is not None and thread is not current_thread():
+            thread.join(timeout=2.0)
 
     def _start_qos_retry_locked(self, client):
         if not (self._missing_qos or self._missing_services) or self._qos_stop.is_set():

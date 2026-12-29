@@ -14,9 +14,10 @@ DEFAULT_HOST = os.getenv("AGENT_BIND_HOST", "127.0.0.1")
 DEFAULT_PORT = 9001
 
 def create_ops_server(
-        ops_agent: OpsAgent, 
+        ops_agent: OpsAgent | None = None,
         host: str = DEFAULT_HOST, 
-        port: int = DEFAULT_PORT
+        port: int = DEFAULT_PORT,
+        executor=None,
     ):
     agent_card = create_agent_card(
         name="ops_agent",
@@ -43,9 +44,12 @@ def create_ops_server(
             )
         ]
     )
-    agent_executor = create_ops_agent_executor(ops_agent=ops_agent)
+    if executor is None:
+        if ops_agent is None:
+            raise ValueError("ops_agent or executor is required")
+        executor = create_ops_agent_executor(ops_agent=ops_agent)
     return create_agent_server(
-        agent_executor=agent_executor,
+        agent_executor=executor,
         agent_card=agent_card,
         host=host,
         port=port

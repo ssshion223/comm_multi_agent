@@ -7,8 +7,8 @@ from .state import PerceptionGraphState
 from langgraph.graph import START, END, StateGraph
 from ..data_class import OpsSnapshot
 class PerceptionWorkflow:
-    def __init__(self, report_event_queue=None):
-        self.network_sensor = NetworkSensor()
+    def __init__(self, report_event_queue=None, sim_client=None):
+        self.network_sensor = NetworkSensor(client=sim_client)
         self.topology_manager = TopologyManager()
         self.link_budget_analyzer = LinkBudgetAnalyzer()
         self.report_event_queue = report_event_queue
