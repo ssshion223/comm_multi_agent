@@ -62,6 +62,7 @@ class Service:
     requirement: QoS
     paths: list[str]
     qos_meet: bool | None = None
+    start_offset_sec: int = 0
 
 @dataclass
 class Event:

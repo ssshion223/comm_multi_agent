@@ -77,6 +77,7 @@ class Service:
     requirement: QoS
     paths: list[str]
     qos_meet: bool | None = None
+    start_offset_sec: int = 0
 
 class RoutingInput(TypedDict):
     # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.

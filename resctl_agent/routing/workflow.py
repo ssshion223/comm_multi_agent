@@ -7,6 +7,7 @@ from threading import Event
 from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
+from .qos_weight import log_weights
 from .state import RoutingGraphState
 from .route_submitter import InstallationGate, JsonTransport, RouteSubmitter
 
@@ -18,6 +19,7 @@ class RoutingWorkflow:
         self.client = client
         self._owned = client is None
         self.gate = InstallationGate()
+        self._reported_weights = set()
         self.stopping = Event()
         self.interrupt = Event()
         self.graph = self._build_graph()
@@ -34,6 +36,7 @@ class RoutingWorkflow:
     def _route_planner(self, state: RoutingGraphState) -> dict:
         started = monotonic()
         result = RoutePlanner(state["link_res"]).plan(state)
+        log_weights(state['candidates'], result['planning_result'].solver_info, self._reported_weights)
         logging.info('Global routing elapsed=%.3fs', monotonic() - started)
         return result
 

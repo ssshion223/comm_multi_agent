@@ -36,6 +36,7 @@ def decode_input(data: dict) -> RoutingState:
         {nid: set(ids) for nid, ids in raw['uav2clusters'].items()})
     services = {sid: Service(**{**service,
                     'priority': _integer(service['priority']),
+                    'start_offset_sec': _integer(service.get('start_offset_sec') or 0),
                     'requirement': QoS(**service['requirement'])})
                 for sid, service in data['services'].items()}
     state = RoutingState(network_topo=topology, clusters_graph=clusters,

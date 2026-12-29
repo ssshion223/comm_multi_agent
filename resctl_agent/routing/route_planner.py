@@ -1,4 +1,4 @@
-"""Maximize admitted priority, then improve estimated media quality.
+"""Maximize estimated QoS contribution, then improve estimated media quality.
 
 Link bandwidth is the residual capacity available before this planning batch.
 """
@@ -7,6 +7,7 @@ from itertools import combinations
 from math import fsum, prod
 
 from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
+from .qos_weight import SCALE, qos_units
 from .media_quality import media_quality, SWITCH_LOSS
 
 
@@ -24,7 +25,8 @@ class RoutePlanner:
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
 
     def _plan(self, candidates: list[CandidateResult]) -> PlanningResult:
-        best, info = self._select_routes(candidates)
+        weights = {c.service.service_id: qos_units(c.service) for c in candidates}
+        best, info = self._select_routes(candidates, weights)
         # Keep the previous solution as a floor if extra paths change greedy orders.
         updated = []
         expanded = False
@@ -37,13 +39,18 @@ class RoutePlanner:
             updated.append(c)
         if expanded:
             candidates = updated
-            trial, details = self._select_routes(candidates)
-            if details['priority_sum'] >= info['priority_sum']:
+            trial, details = self._select_routes(candidates, weights)
+            if details['qos_units_sum'] >= info['qos_units_sum']:
                 best, info = trial, details
+            else:
+                info['qos_units_upper_bound'] = details['qos_units_upper_bound']
         if best:
-            best, info = self._media_pass(candidates, best, info)
+            best, info = self._media_pass(candidates, best, info, weights)
         else:
             logging.info("Route initial combination=none")
+        info['priority_sum'] = sum(c.service.priority for c in candidates if c.service.service_id in best)
+        info['weighted_qos'] = info.pop('qos_units_sum') / SCALE
+        info['weighted_qos_upper_bound'] = info.pop('qos_units_upper_bound') / SCALE
         result = PlanningResult(accepted=best, solver_info=info)
         for c in candidates:
             sid = c.service.service_id
@@ -54,7 +61,7 @@ class RoutePlanner:
                     result.link_load_bps[lid] = result.link_load_bps.get(lid, 0) + c.service.requirement.bandwidth_bps
         return result
 
-    def _select_routes(self, candidates):
+    def _select_routes(self, candidates, weights):
         active = {c.service.service_id: c for c in candidates if c.paths}
         capacity = self.capacity
         users = {}
@@ -65,7 +72,7 @@ class RoutePlanner:
                     if capacity[lid] else float('inf') for lid, ids in users.items()}
         contested = {lid for lid, p in pressure.items() if p > 1}
         def objective(chosen):
-            return (sum(active[s].service.priority for s in chosen),
+            return (sum(weights[s] for s in chosen),
                     -fsum(p.resource_cost for p in chosen.values()),
                     fsum(p.score for p in chosen.values()))
 
@@ -101,7 +108,7 @@ class RoutePlanner:
 
         def density(sid):
             d = demand(sid)
-            return active[sid].service.priority / d if d else float('inf')
+            return weights[sid] / d if d else float('inf')
 
         if not contested:
             logging.info("QoS baseline initial combination=independent-cost")
@@ -113,15 +120,15 @@ class RoutePlanner:
             return best, {'method': 'independent_capacity_safe_optimum',
                           'status': 'optimal_within_candidate_set',
                           'candidate_count': sum(len(c.paths) for c in candidates),
-                          'contested_link_count': 0, 'priority_sum': objective(best)[0],
-                          'priority_upper_bound': objective(best)[0], 'priority_optimal': True,
+                          'contested_link_count': 0, 'qos_units_sum': objective(best)[0],
+                          'qos_units_upper_bound': objective(best)[0], 'qos_optimal': True,
                           'secondary_objectives_optimal': True}
 
         orders = [
-            sorted(active, key=lambda s: (-active[s].service.priority, len(active[s].paths), demand(s), s)),
+            sorted(active, key=lambda s: (-weights[s], len(active[s].paths), demand(s), s)),
             sorted(active, key=lambda s: (-density(s), len(active[s].paths), s)),
-            sorted(active, key=lambda s: (len(active[s].paths), -active[s].service.priority, s)),
-            sorted(active, key=lambda s: (demand(s), -active[s].service.priority, s)),
+            sorted(active, key=lambda s: (len(active[s].paths), -weights[s], s)),
+            sorted(active, key=lambda s: (demand(s), -weights[s], s)),
         ]
         best = {}
         seed = None
@@ -145,11 +152,11 @@ class RoutePlanner:
             chosen, loads = {}, {}
             suffix = [0] * (len(order) + 1)
             for i in range(len(order)-1, -1, -1):
-                suffix[i] = suffix[i+1] + active[order[i]].service.priority
+                suffix[i] = suffix[i+1] + weights[order[i]]
 
-            def search(i, priority):
+            def search(i, units):
                 nonlocal best
-                if priority + suffix[i] < objective(best)[0]:
+                if units + suffix[i] < objective(best)[0]:
                     return
                 if i == len(order):
                     if objective(chosen) > objective(best):
@@ -162,17 +169,17 @@ class RoutePlanner:
                     chosen[sid] = path
                     for lid in path.resource_ids:
                         loads[lid] = loads.get(lid, 0) + demand(sid)
-                    search(i+1, priority + active[sid].service.priority)
+                    search(i+1, units + weights[sid])
                     chosen.pop(sid)
                     for lid in path.resource_ids:
                         loads[lid] -= demand(sid)
-                search(i+1, priority)
+                search(i+1, units)
             search(0, 0)
             return best, {'method': 'input_cost_selected_exact_search',
                           'status': 'optimal_within_candidate_set',
                           'candidate_count': candidate_count, 'estimated_combinations': combinations_count,
-                          'estimated_local_work': local_work, 'priority_sum': objective(best)[0],
-                          'priority_upper_bound': objective(best)[0], 'priority_optimal': True,
+                          'estimated_local_work': local_work, 'qos_units_sum': objective(best)[0],
+                          'qos_units_upper_bound': objective(best)[0], 'qos_optimal': True,
                           'secondary_objectives_optimal': True}
 
         # Strict objective improvement guarantees termination on the finite candidate set.
@@ -194,8 +201,8 @@ class RoutePlanner:
                 # Explicit two-for-one exchanges avoid greedy density/priority traps.
                 rejected = [s for s in pending if s != removed]
                 for first, second in combinations(rejected, 2):
-                    if removed is not None and (active[first].service.priority + active[second].service.priority
-                                                < active[removed].service.priority):
+                    if removed is not None and (weights[first] + weights[second]
+                                                < weights[removed]):
                         continue
                     for p1 in path_orders[first][0]:
                         trial = {**base, first: p1}
@@ -213,28 +220,28 @@ class RoutePlanner:
             best = improved
             moves += 1
 
-        # A valid input-derived upper bound: compulsory link overload forces priority loss.
-        upper = sum(c.service.priority for c in active.values())
+        # Compulsory link overload forces a loss of at least the smallest QoS weight.
+        upper = sum(weights[s] for s in active)
         mandatory = {}
         for sid, c in active.items():
             for lid in set.intersection(*(set(p.resource_ids) for p in c.paths)):
                 mandatory.setdefault(lid, []).append(sid)
         for lid, ids in mandatory.items():
             if sum(demand(s) for s in ids) > capacity[lid]:
-                upper = min(upper, sum(c.service.priority for c in active.values())
-                            - min(active[s].service.priority for s in ids))
+                upper = min(upper, sum(weights[s] for s in active)
+                            - min(weights[s] for s in ids))
         return best, {
             'method': 'capacity_aware_multistart_with_local_exchanges',
             'status': 'heuristic_feasible',
             'candidate_count': sum(len(c.paths) for c in candidates),
             'estimated_combinations': combinations_count, 'estimated_local_work': local_work,
             'contested_link_count': len(contested), 'improvement_rounds': moves,
-            'priority_sum': objective(best)[0], 'priority_upper_bound': upper,
-            'priority_optimal': objective(best)[0] == upper,
+            'qos_units_sum': objective(best)[0], 'qos_units_upper_bound': upper,
+            'qos_optimal': objective(best)[0] == upper,
             'secondary_objectives_optimal': False,
         }
 
-    def _media_pass(self, candidates, baseline, info):
+    def _media_pass(self, candidates, baseline, info, weights):
         # Keep the original solver (including all refill orders) as a hard QoS guard.
         active = {c.service.service_id: c for c in candidates if c.paths}
         def demand(sid):
@@ -256,10 +263,10 @@ class RoutePlanner:
 
         def value(sid, path):
             s = active[sid].service
-            return s.priority * (1 if s.service_type == 'data' else 0.7 + 0.3 * adjusted[id(path)])
+            return 0 if s.service_type == 'data' else 0.3 * s.priority * adjusted[id(path)]
 
         def objective(chosen):
-            return (sum(active[s].service.priority for s in chosen),
+            return (sum(weights[s] for s in chosen),
                     fsum(value(s, p) for s, p in chosen.items()),
                     -sum(current.get(s) != p.link_ids for s, p in chosen.items()),
                     -fsum(p.resource_cost for p in chosen.values()))
@@ -270,7 +277,7 @@ class RoutePlanner:
             groups = {}
             for p in c.paths:
                 key = frozenset(contested & set(p.resource_ids))
-                groups[key] = max(groups.get(key, 0), value(sid, p))
+                groups[key] = max(groups.get(key, -float('inf')), value(sid, p))
             scores = sorted(groups.values(), reverse=True)
             flexibility[sid] = float('inf') if frozenset() in groups else len(groups)
             peak[sid] = scores[0]
@@ -286,9 +293,9 @@ class RoutePlanner:
                 sorted(c.paths, key=lambda p: (p.link_ids != old, -adjusted[id(p)], p.resource_cost, p.link_ids)),
             )
 
-        priority = sorted(active, key=lambda s: (-active[s].service.priority, len(active[s].paths), demand(s), s))
-        density_order = sorted(active, key=lambda s: (-peak[s]/max(1, demand(s)), len(active[s].paths), s))
-        scarce = sorted(active, key=lambda s: (flexibility[s], -active[s].service.priority, -peak[s], s))
+        priority = sorted(active, key=lambda s: (-weights[s], len(active[s].paths), demand(s), s))
+        density_order = sorted(active, key=lambda s: (-weights[s]/max(1, demand(s)), -peak[s], len(active[s].paths), s))
+        scarce = sorted(active, key=lambda s: (flexibility[s], -weights[s], -peak[s], s))
         gains = sorted(active, key=lambda s: (-regret[s], -peak[s], s))
         starts = [
             ('priority/legacy-cost', priority, 0), ('priority/pressure', priority, 2),
@@ -357,5 +364,5 @@ class RoutePlanner:
             reserve(best[sid], demand(sid), loads)
         total = objective(best)[0]
         return best, {**info, 'initial_combination': winner, 'initial_ties': ties,
-                      'priority_sum': total, 'priority_optimal': total == info['priority_upper_bound'],
+                      'qos_units_sum': total, 'qos_optimal': total == info['qos_units_upper_bound'],
                       'secondary_objectives_optimal': False}

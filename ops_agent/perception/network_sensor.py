@@ -12,6 +12,7 @@ class NetworkSensor:
         self.ws = Path(__file__).resolve().parent.parent.parent
         self._thread: Thread | None = None
         self._cursor = 0
+        self.initial_ts_us = 0
         self.event_queue = queue.Queue()
         self._notifier = None
         self.on_simulation_ended = None
@@ -38,6 +39,7 @@ class NetworkSensor:
             ):
                 return False
             self._cursor = int(topo_res["tsUs"])
+            self.initial_ts_us = self._cursor
             with open(f"{self.ws}/json/topology.json", "w", encoding="utf-8") as f:
                 json.dump(topo_res["data"], f, ensure_ascii=False, indent=4)
             with open(f"{self.ws}/json/links.json", "w", encoding="utf-8") as f:

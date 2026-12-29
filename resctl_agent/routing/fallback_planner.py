@@ -9,6 +9,7 @@ from ..data_class import (FallbackPlanningResult,
                          ResourceConflict, RoutingState)
 from .fallback_finder import FallbackFinder
 from .media_quality import media_quality, SWITCH_LOSS
+from .qos_weight import qos_units
 
 
 class FallbackPlanner:
@@ -28,6 +29,7 @@ class FallbackPlanner:
         """
         topology, residual, services = state['network_topo'], state['link_res'], state['services']
         protected = state['planning_result'].accepted
+        weights = {sid: qos_units(services[sid]) for sid in protected}
         protected_load, protected_users = {}, {}
         for sid, path in protected.items():
             service = services[sid]
@@ -71,7 +73,7 @@ class FallbackPlanner:
                         for rid in protected_load.keys() | loads.keys()}
             affected = set().union(*(protected_users.get(rid, set())
                                      for rid, value in overload.items() if value > 0))
-            return (sum(services[sid].priority for sid in affected), len(affected),
+            return (sum(weights[sid] for sid in affected), len(affected),
                     sum(value for rid, value in overload.items() if rid in protected_users),
                     sum(overload.values()),
                     sum(s in current and current[s].link_ids != p.link_ids for s, p in chosen.items()),

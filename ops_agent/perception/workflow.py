@@ -23,6 +23,7 @@ class PerceptionWorkflow:
             if acquired is False:
                 raise RuntimeError("initial acquisition failed")
             self.topology_manager.load()
+            self.link_budget_analyzer.initial_ts_us = self.network_sensor.initial_ts_us
             services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True

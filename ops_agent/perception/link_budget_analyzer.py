@@ -33,6 +33,7 @@ DEFAULT_REQUIREMENTS = {'data': {'delayMs': 428.81081081081084,
 class LinkBudgetAnalyzer:
     def __init__(self):
         self.services_lock = RLock()
+        self.initial_ts_us = 0
         self._missing_qos = set()
         self._qos_stop = Event()
         self._qos_thread = None
@@ -176,6 +177,15 @@ class LinkBudgetAnalyzer:
         self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
         self._qos_thread.start()
 
+    def _start_offset(self, data, event):
+        # Keep the first estimate for the service lifetime, including later recoveries.
+        if not self.initial_ts_us:
+            return 0
+        for stamp in (data.get("startedAtUs"), event.get("tsUs"), data.get("tsUs")):
+            if isinstance(stamp, (int, float)) and stamp > 0:
+                return max(0, int((stamp - self.initial_ts_us) // 1_000_000))
+        return 0
+
     def service_event_update(self, event_list: list[dict], client):
         updated_service_ids: list[str] = []
         for event in event_list:
@@ -234,6 +244,7 @@ class LinkBudgetAnalyzer:
                         requirement=self._qos_for(service_data["serviceType"], requirement),
                         paths=paths,
                         qos_meet=(service_data.get("actual") or {}).get("qosMeet"),
+                        start_offset_sec=self._start_offset(service_data, event) if category == "test" else 0,
                     )
                     with self.services_lock:
                         self.services[service_id] = service
