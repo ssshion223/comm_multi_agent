@@ -2,9 +2,10 @@ import json
 import logging
 from pathlib import Path
 from threading import RLock, Event, Thread
-from copy import deepcopy
+from copy import copy, deepcopy
 
 from ..data_class import QoS, Service, NetworkTopology
+from ..background_prediction import BackgroundForecast
 
 SERVICE_PATH = Path(__file__).resolve().parent.parent.parent / "json" / "services.json"
 
@@ -37,10 +38,14 @@ class LinkBudgetAnalyzer:
         self._qos_stop = Event()
         self._qos_thread = None
         self.on_qos_changed = None
+        self.budget_changed = False
         self.services: dict[str, Service] = {}
         self.residual_bw: dict[str, int] = {}
 
         self._budget_paths: dict[str, list[str]] = {}
+        self.forecast = BackgroundForecast()
+        self._forecast_events = []
+        self._confirmed = set()
 
     @staticmethod
     def _parallel_defaults(topology: NetworkTopology) -> dict[str, str]:
@@ -113,6 +118,9 @@ class LinkBudgetAnalyzer:
         with self.services_lock:
             self.services = services
             self._budget_paths = budget_paths
+            self.forecast = BackgroundForecast()
+            self._forecast_events.clear()
+            self._confirmed.clear()
         logging.info("Initial background paths adjusted for bandwidth accounting: %d", len(budget_paths))
         return self.services
 
@@ -166,6 +174,8 @@ class LinkBudgetAnalyzer:
                             if service is not None:
                                 if service.status and service.requirement != qos:
                                     changed = True
+                                    if self.forecast.reasons.get(service_id) in ('qos', 'keep_live', 'disconnected', 'best_effort'):
+                                        self.forecast.dirty.add(service_id)
                                 service.requirement = qos
                                 self._missing_qos.discard(service_id)
                     except Exception:
@@ -176,8 +186,11 @@ class LinkBudgetAnalyzer:
         self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
         self._qos_thread.start()
 
-    def service_event_update(self, event_list: list[dict], client):
+    def service_event_update(self, event_list: list[dict], client, *, notify_path_only=True):
         updated_service_ids: list[str] = []
+        changed_budget = False
+        with self.services_lock:
+            self._forecast_events.extend(event_list)
         for event in event_list:
             event_type = event["type"]
             if event_type != "service_state_changed":
@@ -189,20 +202,35 @@ class LinkBudgetAnalyzer:
             if service_id in self.services:
                 with self.services_lock:
                     service = self.services[service_id]
+                    if service.category == 'background' and service.status != is_running:
+                        changed_budget = True
                     service.status = is_running
-                if event["payload"]["pathChanged"] is True:
-                    service_res = client.get_json(
-                        path=f"/services/{service_id}"
-                    )
-                    service_path = service_res["data"]["path"]
+                if event["payload"].get("pathChanged") is True:
+                    try:
+                        service_res = client.get_json(path=f"/services/{service_id}")
+                        service_path = service_res["data"]["path"] or {}
+                    except Exception:
+                        if service.category != 'background':
+                            raise
+                        logging.warning("No path confirmation for %s, retaining local estimate",
+                                        service_id, exc_info=True)
+                        continue
                     paths = [
                         segment["id"]
-                        for segment in service_path["segments"]
+                        for segment in service_path.get("segments", [])
                         if segment["type"] == "link"
                     ]
                     with self.services_lock:
+                        if service.category == 'background' and is_running:
+                            old = self._budget_paths.get(service_id, service.paths)
+                            expected = self.forecast.paths.get(service_id, tuple(old))
+                            if tuple(paths) != expected:
+                                changed_budget = True
+                            logging.info("BGV reconciliation %s predicted=%s reported=%s",
+                                         service_id, expected, paths)
                         self.services[service_id].paths = paths
                         self._budget_paths.pop(service_id, None)
+                        self._confirmed.add(service_id)
                     updated_service_ids.append(service_id)
             else:
                 if is_running:
@@ -211,15 +239,16 @@ class LinkBudgetAnalyzer:
                     )
                     service_data = service_res["data"]
                     requirement = service_data.get("requirement") or {}
-                    service_path = service_data["path"]
+                    service_path = service_data["path"] or {}
                     paths = [
                         segment["id"]
-                        for segment in service_path["segments"]
+                        for segment in service_path.get("segments", [])
                         if segment["type"] == "link"
                     ]
 
                     if service_id.startswith("BGV"):
                         category = "background"
+                        changed_budget = True
                     elif service_id.startswith("TSV"):
                         category = "test"
 
@@ -237,10 +266,18 @@ class LinkBudgetAnalyzer:
                     )
                     with self.services_lock:
                         self.services[service_id] = service
+                        self._confirmed.add(service_id)
                         if not self._complete_qos(requirement):
                             self._missing_qos.add(service_id)
                     self.start_qos_retry(client)
                     updated_service_ids.append(service_id)
+        # A path-only batch normally updates OPS silently. Notify the original
+        # scheduler when an actual BGV route invalidates the budget given to TSV.
+        self.budget_changed = changed_budget
+        if notify_path_only and changed_budget and self.on_qos_changed and all(
+                e["type"] == "service_state_changed" and e["payload"].get("pathChanged")
+                for e in event_list):
+            self.on_qos_changed()
         return updated_service_ids
 
     @staticmethod
@@ -281,7 +318,7 @@ class LinkBudgetAnalyzer:
 
         return directed_hops
 
-    def link_budget_compute(self, topology: NetworkTopology):
+    def link_budget_compute(self, topology: NetworkTopology, *, intermediate=False):
         residual_bw: dict[str, int] = {}
 
         for link_id, link in topology.links.items():
@@ -290,20 +327,25 @@ class LinkBudgetAnalyzer:
             residual_bw[f"neg-{link_id}"] = capacity
 
         with self.services_lock:
-            services = self.services_snapshot()
+            # 中间时刻只在锁内读业务，避免每个微秒级事件都深拷贝全部业务。
+            services = self.services.copy() if intermediate else self.services_snapshot()
             for sid, path in self._budget_paths.items():
+                if intermediate:
+                    services[sid] = copy(services[sid])
                 services[sid].paths = path
-
-        for service in services.values():
-            if not service.status:
-                continue
-            if service.category != "background":
-                continue
-
-            for edge in self._service_directed_hops(service, topology):
-                residual_bw[edge] -= service.requirement.bandwidth_bps
+            self.forecast.observe(self._forecast_events, topology, services,
+                                  self._budget_paths, self._confirmed)
+            self._forecast_events.clear()
+            self._confirmed.clear()
+            pending = len(self.forecast.dirty)
+            limit_hits = self.forecast.reserve(services, topology, residual_bw)
+        if pending or limit_hits:
+            logging.info("BGV forecasts refreshed=%d tracked=%d search_limit_hits=%d",
+                         pending, len(self.forecast.paths), limit_hits)
 
         self.residual_bw = residual_bw
+        if intermediate:
+            return
         # Use the same QoS snapshot for resource accounting and test routing.
         return {sid: svc for sid, svc in services.items() if svc.category == "test"}
 

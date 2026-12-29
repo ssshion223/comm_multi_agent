@@ -155,6 +155,7 @@ class RoutingState(RoutingInput, total=False):
 
     service_paths_snapshot: dict[str, list[str]]
     affected_link_list: list[str]
+    reliability_history: dict
     modified_service_ids: list[str]
     submission_stop_code: int | None
     submission_receipts: dict[str, dict]

@@ -3,7 +3,7 @@ import time
 import queue
 from http_utility import SimClient
 from pathlib import Path
-from threading import Thread
+from threading import Thread, Lock
 from requests.exceptions import HTTPError
 # from ..data_class import Event, QoS, Service
 class NetworkSensor:
@@ -12,6 +12,8 @@ class NetworkSensor:
         self.ws = Path(__file__).resolve().parent.parent.parent
         self._thread: Thread | None = None
         self._cursor = 0
+        self._batch_lock = Lock()
+        self.initial_us = self._watermark = 0
         self.event_queue = queue.Queue()
         self._notifier = None
         self.on_simulation_ended = None
@@ -46,6 +48,12 @@ class NetworkSensor:
             #     json.dump(service_res["data"], f, ensure_ascii=False, indent=4)
             service_ids: list[str] = [service["serviceId"] for service in service_res["data"]["services"]]
             service_details = self.client.get_json_many(path="/services", ids=service_ids)
+            # Only count time after the initial composite snapshot is available.
+            with self._batch_lock:
+                self.event_queue = queue.Queue()
+                self.initial_us = self._watermark = max(
+                    int(r.get("tsUs") or 0) for r in
+                    (topo_res, link_res, service_res, *service_details.values()))
             with open(f"{self.ws}/json/services.json", "w", encoding="utf-8") as f:
                 json.dump(service_details, f, ensure_ascii=False, indent=4)
             return True
@@ -84,8 +92,8 @@ class NetworkSensor:
                     continue
                 response = reply["data"]
                 events = response["events"]
+                self._publish(events, reply.get("tsUs"))
                 if events:
-                    self.event_queue.put(events)
                     needs_orchestrator = any(
                         not (
                             event["type"] == "service_state_changed"
@@ -98,11 +106,26 @@ class NetworkSensor:
             except Exception:
                 consecutive_stops = 0
             time.sleep(0.2)
+
+    def _publish(self, events, server_us):
+        # A full page can leave earlier events on the server. Do not advance
+        # beyond the last delivered event until the backlog has been drained.
+        stamp = max((int(e.get("tsUs") or 0) for e in events), default=0)
+        if len(events) < 1000:
+            stamp = max(stamp, int(server_us or 0))
+        with self._batch_lock:
+            if events:
+                self.event_queue.put(events)
+            self._watermark = max(self._watermark, stamp)
+
+    def drain_timed_events(self):
+        events = []
+        with self._batch_lock:
+            while True:
+                try:
+                    events.extend(self.event_queue.get_nowait())
+                except queue.Empty:
+                    return events, self._watermark
+
     def drain_events(self) -> list[dict]:
-        events: list[dict] = []
-        while True:
-            try:
-                batch = self.event_queue.get_nowait()
-            except queue.Empty:
-                return events
-            events.extend(batch)
+        return self.drain_timed_events()[0]

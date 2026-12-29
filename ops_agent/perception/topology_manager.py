@@ -198,7 +198,9 @@ class TopologyManager:
             if event_type == "service_state_changed":
                 continue
             if event_type == "link_state_changed":
-                link = self.topology.links[event["payload"]["linkId"]]
+                link = self.topology.links.get(event["payload"]["linkId"])
+                if link is None:  # Links to nodes filtered out at load time.
+                    continue
                 if event["payload"]["event"] == "param_change":
                     qos = event["payload"]["params"]
                     link.link_qos.bandwidth_bps = qos["bandwidthBps"]
@@ -213,6 +215,7 @@ class TopologyManager:
             if event_type == "node_state_changed":
                 payload = event["payload"]
                 node_id = payload["nodeId"]
-                self.topology.nodes[node_id].online = payload["state"] == "online"
+                if node_id in self.topology.nodes and "state" in payload:
+                    self.topology.nodes[node_id].online = payload["state"] == "online"
             # if event_type == "service_state_changed":
             #     if event["payload"]["event"] 

@@ -80,6 +80,7 @@ class OpsSnapshot:
     clusters_graph: ClusterGraph
     services: dict[str, Service]
     affected_link_list: list[str] = field(default_factory=list)
+    reliability_history: dict = field(default_factory=dict)
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):

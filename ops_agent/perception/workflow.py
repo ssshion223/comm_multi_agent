@@ -6,6 +6,7 @@ from .link_budget_analyzer import LinkBudgetAnalyzer
 from .state import PerceptionGraphState
 from langgraph.graph import START, END, StateGraph
 from ..data_class import OpsSnapshot
+from ..reliability_history import ReliabilityHistory, apply_events
 class PerceptionWorkflow:
     def __init__(self, report_event_queue=None):
         self.network_sensor = NetworkSensor()
@@ -25,6 +26,9 @@ class PerceptionWorkflow:
             self.topology_manager.load()
             services = self.link_budget_analyzer.load_services(self.topology_manager.topology)
             self.topology_manager.bind_uav_masters(services)
+            self._history = ReliabilityHistory(self.network_sensor.initial_us)
+            self._pending_links.clear()
+            self._last_event_us = self._observed_us = self.network_sensor.initial_us
             self._initial_ready = True
             self.resume_background()
             return {"initial_acquired": True, "error": None}
@@ -42,7 +46,7 @@ class PerceptionWorkflow:
 
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
-            events = self.network_sensor.drain_events()
+            events, self._observed_us = self.network_sensor.drain_timed_events()
             self._pending_links.update(
                 event["payload"]["linkId"] for event in events
                 if event["type"] == "link_state_changed"
@@ -57,16 +61,9 @@ class PerceptionWorkflow:
             ]
             if report_events:
                 self.report_event_queue.put(report_events)
-            self.topology_manager.topo_event_update(events)
-            updated_service_ids = self.link_budget_analyzer.service_event_update(
-                events,
-                self.network_sensor.client,
-            )
-            if updated_service_ids:
-                self.topology_manager.bind_uav_masters(
-                    self.link_budget_analyzer.services_snapshot(),
-                    service_ids=updated_service_ids,
-                )
+            self._last_event_us = apply_events(
+                self._history, self.topology_manager, self.link_budget_analyzer,
+                events, self.network_sensor.client, self._observed_us)
             return {"sync_net_state": True, "error": None}
         except Exception:
             raise RuntimeError("sync net state failed")
@@ -74,6 +71,9 @@ class PerceptionWorkflow:
     def _link_resource_assessment(self, state: PerceptionGraphState):
         try:
             self._test_services = self.link_budget_analyzer.link_budget_compute(self.topology_manager.topology)
+            self._history.record(self._last_event_us, self.topology_manager.topology,
+                                 self.link_budget_analyzer.residual_bw)
+            self._history.advance(self._observed_us)
             return {"link_assessment": True, "error": None}
         except Exception:
             raise RuntimeError("link assessment failed")
@@ -88,6 +88,7 @@ class PerceptionWorkflow:
                 clusters_graph=self.topology_manager.cluster_graph,
                 services=self._test_services,
                 affected_link_list=sorted(self._pending_links),
+                reliability_history=self._history.snapshot(),
             )
             return {
                 "snapshot": snapshot,
