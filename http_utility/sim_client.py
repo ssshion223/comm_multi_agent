@@ -86,8 +86,22 @@ class SimClient:
                 and _service_gate
                 and _is_service_query_path(path)
         ):
+            started = time.monotonic()
             with self._operation_scheduler.service_read_batch():
-                return self._get_json_unlocked(path, params, timeout=timeout)
+                response = self._get_json_unlocked(
+                    path,
+                    params,
+                    timeout=timeout,
+                )
+                if (
+                        _is_services_list_path(path)
+                        and isinstance(response, dict)
+                        and response.get("code") == 0
+                ):
+                    self._operation_scheduler.note_service_read(
+                        time.monotonic() - started
+                    )
+            return response
         return self._get_json_unlocked(path, params, timeout=timeout)
 
     def _get_json_unlocked(
@@ -175,6 +189,10 @@ class SimClient:
             self._operation_scheduler.seed_candidates(service_ids)
         else:
             self._service_cache_gate.start(service_ids)
+
+    def finish_service_initialization(self):
+        if self._operation_scheduler is not None:
+            self._operation_scheduler.finish_initialization()
 
     def wait_service_cache_ready(self, timeout=None):
         if self._operation_scheduler is not None:
@@ -334,3 +352,8 @@ def _is_service_query_path(path: str) -> bool:
     return parts == ["services"] or (
         len(parts) == 2 and parts[0] == "services"
     )
+
+
+def _is_services_list_path(path: str) -> bool:
+    clean = path.split("?", 1)[0].split("#", 1)[0].strip("/")
+    return clean == "services"

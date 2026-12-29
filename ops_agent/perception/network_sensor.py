@@ -107,6 +107,16 @@ class NetworkSensor:
                     if response.get("code") == 0:
                         service_details[sid] = response
 
+            if getattr(
+                    self.client,
+                    "uses_operation_scheduler",
+                    False,
+            ):
+                # Initial service reads are deliberately outside the runtime
+                # probe window. Start bootstrap confirmation only after all
+                # initial details have been acquired.
+                self.client.finish_service_initialization()
+
             self.missing_service_ids = set(service_ids) - set(service_details)
             if self.missing_service_ids:
                 logging.warning(

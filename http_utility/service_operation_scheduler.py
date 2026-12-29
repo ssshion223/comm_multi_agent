@@ -11,12 +11,14 @@ from .service_cache_gate import ServiceCacheRefreshing
 PROBE_HTTP_TIMEOUT = 100.0
 PROBE_SLOW_SECONDS = 0.8
 POST_WINDOW_SECONDS = 4.0
+POST_COOLDOWN_SECONDS = 1.2
 FAST_PROBE_RETRY_DELAY = 0.05
 REFRESH_BACKOFFS = (0.5, 1.0, 2.0)
 
 UNKNOWN = "UNKNOWN"
 PROBING = "PROBING"
 POST_WINDOW = "POST_WINDOW"
+COOLDOWN = "COOLDOWN"
 WAITING_POST = "WAITING_POST"
 SERVICE_READ = "SERVICE_READ"
 BACKOFF = "BACKOFF"
@@ -27,14 +29,17 @@ class ServiceOperationScheduler:
 
     Only one operation group is allowed at a time:
 
-    * a service-cache probe, or
+    * a service-cache probe through GET /services, or
     * an Ops service-detail read batch (its existing internal concurrency is
       retained), or
     * one Resctl path submission (including installation confirmation).
 
-    Only a successful probe that actually waited at least 0.8s confirms a
-    refresh and opens a four-second path-submission window. If a path
-    installation outlives that window, the next probe waits for it to finish.
+    Only a successful GET that actually waited at least 0.8s confirms a
+    refresh. The first accepted GET during initialization and later probes may
+    provide that confirmation. A confirmed refresh opens a four-second
+    path-submission window, followed by a 1.2-second cooldown before the next
+    probe. If a path installation outlives the window, the next probe waits
+    for it to finish.
     """
 
     def __init__(self, client):
@@ -49,6 +54,9 @@ class ServiceOperationScheduler:
         self._active_service_read = False
         self._pending_service_reads = 0
         self._post_window_until = 0.0
+        self._probe_resume_at = 0.0
+        self._refresh_confirmed_at: float | None = None
+        self._runtime_started = False
         self._backoff_index = 0
         self._last_probe_elapsed = None
 
@@ -72,7 +80,7 @@ class ServiceOperationScheduler:
                 if self._index >= len(ids):
                     self._index = 0
 
-    def start(self, service_ids):
+    def start(self, service_ids=()):
         ids = list(dict.fromkeys(
             str(service_id) for service_id in service_ids if service_id
         ))
@@ -81,18 +89,64 @@ class ServiceOperationScheduler:
                 self._candidates = ids
                 if self._index >= len(ids):
                     self._index = 0
-            if not self._candidates:
-                return
+            self._runtime_started = True
             if self._thread is not None and self._thread.is_alive():
+                self._apply_confirmed_timeline_locked()
                 self._condition.notify_all()
                 return
             self._stop.clear()
+            self._apply_confirmed_timeline_locked()
             self._thread = threading.Thread(
                 target=self._run,
                 name="service_operation_probe",
                 daemon=True,
             )
             self._thread.start()
+
+    def finish_initialization(self):
+        """Enable the runtime timeline after Ops has finished initial reads."""
+        with self._condition:
+            self._runtime_started = True
+            self._apply_confirmed_timeline_locked()
+            if self._thread is None or not self._thread.is_alive():
+                self._stop.clear()
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="service_operation_probe",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._condition.notify_all()
+
+    def note_service_read(self, elapsed):
+        """Use a slow, successful Ops /services read as a refresh anchor."""
+        if elapsed is None or elapsed < PROBE_SLOW_SECONDS:
+            return
+        with self._condition:
+            now = time.monotonic()
+            self._refresh_confirmed_at = now
+            self._post_window_until = now + POST_WINDOW_SECONDS
+            self._probe_resume_at = (
+                self._post_window_until + POST_COOLDOWN_SECONDS
+            )
+            if self._runtime_started and not self._active_post:
+                self._apply_confirmed_timeline_locked()
+            self._condition.notify_all()
+
+    def _apply_confirmed_timeline_locked(self):
+        """Apply a shared refresh anchor without issuing another probe."""
+        anchor = self._refresh_confirmed_at
+        if anchor is None:
+            return False
+        now = time.monotonic()
+        if now < self._post_window_until:
+            self._state = POST_WINDOW
+            return True
+        if now < self._probe_resume_at:
+            self._state = COOLDOWN
+            return True
+        self._refresh_confirmed_at = None
+        return False
 
     def stop(self):
         self._stop.set()
@@ -204,14 +258,10 @@ class ServiceOperationScheduler:
                 self._condition.notify_all()
 
     def _probe_once(self):
-        with self._condition:
-            if not self._candidates:
-                return "unavailable"
-            service_id = self._candidates[self._index % len(self._candidates)]
         started = time.monotonic()
         try:
             response = self._client._get_json_unlocked(
-                path=f"/services/{service_id}",
+                path="/services",
                 timeout=PROBE_HTTP_TIMEOUT,
             )
         except Exception:
@@ -223,11 +273,13 @@ class ServiceOperationScheduler:
         data = response.get("data") or {}
         if code in (2001, 2002):
             return "refresh", elapsed
-        if code == 1003 or data.get("status") != "running":
-            self.rotate_probe(service_id)
-            return "rotate", elapsed
         if code != 0:
             return "refresh", elapsed
+        services = data.get("services")
+        if not isinstance(services, list) or not services:
+            return "refresh", elapsed
+        if not any(item.get("status") == "running" for item in services):
+            return "rotate", elapsed
         return "ready", elapsed
 
     def _run(self):
@@ -246,6 +298,19 @@ class ServiceOperationScheduler:
                             self._condition.notify_all()
                         self._condition.wait(0.05)
                         continue
+                    now = time.monotonic()
+                    if self._apply_confirmed_timeline_locked():
+                        self._condition.notify_all()
+                        deadline = (
+                            self._post_window_until
+                            if self._state == POST_WINDOW
+                            else self._probe_resume_at
+                        )
+                        self._condition.wait(min(
+                            max(0.0, deadline - now),
+                            0.25,
+                        ))
+                        continue
                     self._state = PROBING
                     self._condition.notify_all()
                     break
@@ -253,6 +318,7 @@ class ServiceOperationScheduler:
                     return
 
             result, elapsed = self._probe_once()
+            sleep_for = None
             with self._condition:
                 self._last_probe_elapsed = elapsed
                 if self._stop.is_set():
@@ -269,25 +335,27 @@ class ServiceOperationScheduler:
                         self._backoff_index = 0
                         self._state = PROBING
                         self._condition.notify_all()
-                        self._stop.wait(FAST_PROBE_RETRY_DELAY)
-                        continue
-                    self._backoff_index = 0
-                    self._post_window_until = (
-                        time.monotonic() + POST_WINDOW_SECONDS
-                    )
-                    self._state = POST_WINDOW
-                    self._condition.notify_all()
-                    logging.info(
-                        "Service cache probe waited %.3fs; open %.1fs "
-                        "POST window",
-                        elapsed,
-                        POST_WINDOW_SECONDS,
-                    )
+                        sleep_for = FAST_PROBE_RETRY_DELAY
+                    else:
+                        self._backoff_index = 0
+                        now = time.monotonic()
+                        self._refresh_confirmed_at = now
+                        self._post_window_until = now + POST_WINDOW_SECONDS
+                        self._probe_resume_at = (
+                            self._post_window_until + POST_COOLDOWN_SECONDS
+                        )
+                        self._state = POST_WINDOW
+                        self._condition.notify_all()
+                        logging.info(
+                            "Service cache probe waited %.3fs; open %.1fs "
+                            "POST window",
+                            elapsed,
+                            POST_WINDOW_SECONDS,
+                        )
                 elif result == "rotate":
                     self._state = UNKNOWN
                     self._condition.notify_all()
-                    self._stop.wait(0.1)
-                    continue
+                    sleep_for = 0.1
                 else:
                     delay = REFRESH_BACKOFFS[
                         min(self._backoff_index, len(REFRESH_BACKOFFS) - 1)
@@ -295,20 +363,6 @@ class ServiceOperationScheduler:
                     self._backoff_index += 1
                     self._state = BACKOFF
                     self._condition.notify_all()
-                    self._stop.wait(delay)
-                    continue
-
-            with self._condition:
-                while not self._stop.is_set():
-                    remaining = self._post_window_until - time.monotonic()
-                    if remaining > 0:
-                        self._condition.wait(min(remaining, 0.25))
-                        continue
-                    if self._active_post:
-                        self._state = WAITING_POST
-                        self._condition.notify_all()
-                        self._condition.wait(0.05)
-                        continue
-                    self._state = UNKNOWN
-                    self._condition.notify_all()
-                    break
+                    sleep_for = delay
+            if sleep_for is not None:
+                self._stop.wait(sleep_for)
