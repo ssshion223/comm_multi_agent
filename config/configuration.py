@@ -14,6 +14,7 @@ sim_base_url = os.getenv("SIM_BASE_URL", "http://192.168.1.25:10100/api/open/v1"
 sim_token = os.getenv("SIM_TOKEN", "open-3e3b67617787ba3538fb87f4")
 sim_agent_id = os.getenv("SIM_AGENT_ID", "B03-20261109-0008")
 
+
 # Local agent services; override when agents run in separate containers.
 ops_url = os.getenv("OPS_URL", "http://127.0.0.1:9001")
 resctl_url = os.getenv("RESCTL_URL", "http://127.0.0.1:9003")
