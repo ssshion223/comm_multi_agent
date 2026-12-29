@@ -9,6 +9,7 @@ from config.configuration import (
     sim_agent_id
 )
 from .service_cache_gate import ServiceCacheGate, ServiceCacheRefreshing
+from .service_operation_scheduler import ServiceOperationScheduler
 
 SERVICE_DETAIL_TIMEOUT = 1.0
 SERVICE_BACKGROUND_RETRY_TIMEOUT = 2.0
@@ -23,7 +24,8 @@ class SimClient:
             agent_id: str = sim_agent_id,
             timeout: float = 30,
             max_workers: int = 8,
-            max_queries_persec: float = 100
+            max_queries_persec: float = 100,
+            use_operation_scheduler: bool = False,
             ):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -41,10 +43,25 @@ class SimClient:
             max_workers=max_workers,
             thread_name_prefix="sim_read"
         )
-        self._service_cache_gate = ServiceCacheGate(self)
+        self._operation_scheduler = (
+            ServiceOperationScheduler(self)
+            if use_operation_scheduler
+            else None
+        )
+        self._service_cache_gate = (
+            None
+            if self._operation_scheduler is not None
+            else ServiceCacheGate(self)
+        )
+
+    def stop_service_operations(self):
+        if self._operation_scheduler is not None:
+            self._operation_scheduler.stop()
+        elif self._service_cache_gate is not None:
+            self._service_cache_gate.stop()
 
     def close(self):
-        self._service_cache_gate.stop()
+        self.stop_service_operations()
         self._executor.shutdown(wait=True, cancel_futures=False)
         with self._sessions_lock:
             sessions = self._sessions
@@ -52,11 +69,34 @@ class SimClient:
         for session in sessions:
             session.close()
 
-    def get_json(self,
-                 path: str,
-                 params: dict | None = None,
-                 *, timeout: float | None = None
-                 ):
+    @property
+    def uses_operation_scheduler(self):
+        return self._operation_scheduler is not None
+
+    def get_json(
+            self,
+            path: str,
+            params: dict | None = None,
+            *,
+            timeout: float | None = None,
+            _service_gate: bool = True,
+    ):
+        if (
+                self._operation_scheduler is not None
+                and _service_gate
+                and _is_service_query_path(path)
+        ):
+            with self._operation_scheduler.service_read_batch():
+                return self._get_json_unlocked(path, params, timeout=timeout)
+        return self._get_json_unlocked(path, params, timeout=timeout)
+
+    def _get_json_unlocked(
+            self,
+            path: str,
+            params: dict | None = None,
+            *,
+            timeout: float | None = None,
+    ):
         self._wait_query_slot()
         url = self._base_url + "/" + path.lstrip("/")
         session = self._get_session()
@@ -125,10 +165,32 @@ class SimClient:
         return results
 
     def start_service_probe(self, service_ids):
-        self._service_cache_gate.start(service_ids)
+        if self._operation_scheduler is not None:
+            self._operation_scheduler.start(service_ids)
+        else:
+            self._service_cache_gate.start(service_ids)
+
+    def seed_service_probe(self, service_ids):
+        if self._operation_scheduler is not None:
+            self._operation_scheduler.seed_candidates(service_ids)
+        else:
+            self._service_cache_gate.start(service_ids)
 
     def wait_service_cache_ready(self, timeout=None):
+        if self._operation_scheduler is not None:
+            return self._operation_scheduler.wait_post_window(timeout)
         return self._service_cache_gate.wait_ready(timeout)
+
+    def post_operation(self, should_stop=lambda: False,
+                       should_interrupt=lambda: False):
+        if self._operation_scheduler is None:
+            raise RuntimeError(
+                "post_operation is only available in single-process mode"
+            )
+        return self._operation_scheduler.post_operation(
+            should_stop=should_stop,
+            should_interrupt=should_interrupt,
+        )
 
     def get_service_detail(
             self,
@@ -138,6 +200,13 @@ class SimClient:
             wait: bool = False,
             wait_timeout: float | None = 0,
     ):
+        if self._operation_scheduler is not None:
+            with self._operation_scheduler.service_read_batch():
+                return self._get_service_detail_unlocked(
+                    service_id,
+                    timeout=timeout,
+                )
+
         gate = self._service_cache_gate
         ready = gate.wait_ready(wait_timeout) if wait else gate.wait_ready(0)
         if not ready:
@@ -160,6 +229,25 @@ class SimClient:
                 gate.rotate_probe(service_id)
         return response
 
+    def _get_service_detail_unlocked(
+            self,
+            service_id: str,
+            *,
+            timeout: float | None = None,
+    ):
+        response = self.get_json(
+            path=f"/services/{service_id}",
+            timeout=self._timeout if timeout is None else timeout,
+            _service_gate=False,
+        )
+        if (
+                self._operation_scheduler is not None
+                and response.get("code") == 0
+                and (response.get("data") or {}).get("status") != "running"
+        ):
+            self._operation_scheduler.rotate_probe(service_id)
+        return response
+
     def get_service_details_many_partial(
             self,
             service_ids: list[str],
@@ -167,6 +255,32 @@ class SimClient:
             timeout: float | None = None,
             wait_timeout: float | None = SERVICE_REFRESH_TIMEOUT,
     ) -> tuple[dict[str, dict], dict[str, Exception]]:
+        unique_ids = list(dict.fromkeys(service_ids))
+        if self._operation_scheduler is not None:
+            try:
+                with self._operation_scheduler.service_read_batch(
+                        timeout=wait_timeout,
+                ):
+                    futures = {
+                        self._executor.submit(
+                            self._get_service_detail_unlocked,
+                            _id,
+                            timeout=timeout,
+                        ): _id
+                        for _id in unique_ids
+                    }
+                    results: dict[str, dict] = {}
+                    errors: dict[str, Exception] = {}
+                    for future in as_completed(futures):
+                        _id = futures[future]
+                        try:
+                            results[_id] = future.result()
+                        except Exception as error:
+                            errors[_id] = error
+                    return results, errors
+            except ServiceCacheRefreshing as error:
+                return {}, {sid: error for sid in unique_ids}
+
         gate = self._service_cache_gate
         if not gate.wait_ready(wait_timeout):
             error = ServiceCacheRefreshing("service cache did not become ready")
@@ -178,7 +292,7 @@ class SimClient:
                 timeout=timeout,
                 wait=False,
             ): _id
-            for _id in dict.fromkeys(service_ids)
+            for _id in unique_ids
         }
         results: dict[str, dict] = {}
         errors: dict[str, Exception] = {}
@@ -212,3 +326,11 @@ class SimClient:
             self._next_query_at = max(now, self._next_query_at) + self._query_interval
         if delay:
             time.sleep(delay)
+
+
+def _is_service_query_path(path: str) -> bool:
+    clean = path.split("?", 1)[0].split("#", 1)[0].strip("/")
+    parts = clean.split("/")
+    return parts == ["services"] or (
+        len(parts) == 2 and parts[0] == "services"
+    )

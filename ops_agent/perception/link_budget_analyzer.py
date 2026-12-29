@@ -273,7 +273,13 @@ class LinkBudgetAnalyzer:
                     if not pending:
                         self._qos_thread = None
                         return
-                wait_ready = getattr(client, "wait_service_cache_ready", None)
+                wait_ready = None
+                if not getattr(client, "uses_operation_scheduler", False):
+                    wait_ready = getattr(
+                        client,
+                        "wait_service_cache_ready",
+                        None,
+                    )
                 if wait_ready is not None and not wait_ready(0.25):
                     continue
                 changed = False

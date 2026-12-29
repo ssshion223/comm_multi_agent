@@ -81,11 +81,22 @@ class NetworkSensor:
                 probe_ids = (
                     running_tests + running_services + all_tests + service_ids
                 )
-                self.client.start_service_probe(probe_ids)
-                if not self.client.wait_service_cache_ready(
-                        SERVICE_REFRESH_TIMEOUT,
+                if getattr(
+                        self.client,
+                        "uses_operation_scheduler",
+                        False,
                 ):
-                    raise RuntimeError("service cache probe did not become ready")
+                    # Resctl starts the single probe when its first routing
+                    # batch begins. Initial Ops reads happen before that probe.
+                    self.client.seed_service_probe(probe_ids)
+                else:
+                    self.client.start_service_probe(probe_ids)
+                    if not self.client.wait_service_cache_ready(
+                            SERVICE_REFRESH_TIMEOUT,
+                    ):
+                        raise RuntimeError(
+                            "service cache probe did not become ready"
+                        )
 
                 fetched, _errors = self.client.get_service_details_many_partial(
                     service_ids,

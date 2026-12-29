@@ -1,6 +1,7 @@
 """Routing graph submission node and transport adapter."""
 from collections import deque
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from typing import Protocol
 from uuid import uuid4
 import logging
@@ -85,6 +86,21 @@ class RouteSubmitter:
             if waiter(min(_CACHE_WAIT_SLICE, remaining)):
                 return True
 
+    @contextmanager
+    def _post_slot(self, should_stop, should_interrupt):
+        """Hold one scheduler post slot for POST and installation confirmation."""
+        if getattr(self.client, "uses_operation_scheduler", False):
+            with self.client.post_operation(
+                    should_stop=should_stop,
+                    should_interrupt=should_interrupt,
+            ) as acquired:
+                yield acquired
+            return
+        if not self._wait_cache_ready(should_stop, should_interrupt):
+            yield False
+            return
+        yield True
+
     def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
         request_id = request_id or f'route-{uuid4().hex}'
@@ -131,8 +147,9 @@ class RouteSubmitter:
             time.sleep(0.1)
             if should_stop():
                 break
-            if not self._wait_cache_ready(should_stop, lambda: False):
-                return False
+            if not getattr(self.client, "uses_operation_scheduler", False):
+                if not self._wait_cache_ready(should_stop, lambda: False):
+                    return False
             attempts += 1
             try:
                 response = self.client.get_json(f'/services/{service_id}/path')
@@ -244,77 +261,79 @@ class RouteSubmitter:
                     if should_stop() or should_interrupt():
                         return dict(self.receipts)
                     time.sleep(min(remaining, 0.1))
-            current_path = (paths_snapshot[sid] if paths_snapshot is not None
-                            else by_id[sid].paths)
-            if not self._wait_cache_ready(should_stop, should_interrupt):
-                break
-            try:
-                cached = _ACCEPTED_PATHS.get(sid)
-                if retry_at is not None or (
-                        paths_snapshot is not None and cached and cached != tuple(current_path)):
-                    # The OPS snapshot may precede our last POST, or a system
-                    # reroute may have superseded it. Recheck before retrying.
-                    check = self.client.get_json(f'/services/{sid}/path')
-                    if check.get('code') in (2001, 2002):
-                        self.submission_stop_code = check['code']
-                        break
-                    if check.get('code') != 0:
-                        continue
-                    current_path = tuple(seg['id'] for seg in check['data']['segments']
-                                         if seg['type'] == 'link')
-                    if cached != current_path:
-                        _ACCEPTED_PATHS.pop(sid, None)
-                if tuple(current_path) == tuple(path.link_ids) or (
-                        paths_snapshot is None and cached == tuple(path.link_ids)):
-                    continue
-            except (RequestException, KeyError, TypeError, ValueError) as error:
-                logging.warning('Could not verify conflicting path for %s: %s', sid, error)
-                continue
-            if not self._wait_cache_ready(should_stop, should_interrupt):
-                break
-            try:
-                if should_stop() or should_interrupt():
+            with self._post_slot(should_stop, should_interrupt) as acquired:
+                if not acquired:
                     break
-                logging.info('Route submission: service=%s priority=%s qosMeet=%s '
-                             'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
-                             by_id[sid].qos_meet, work[sid], path.link_ids)
-                request_id = None if retry_at is not None else (request_ids or {}).get(sid)
-                response = self._submit(by_id[sid], path, request_id=request_id)
-                code = response.get('code')
-                if code == 0:
-                    related.clear()
-                if code == 2003:
-                    logging.warning('Skipping %s: path already changing', sid)
-                    continue
-                if code in (2001, 2002):
-                    self.submission_stop_code = code
-                    break
-                if sid in self.receipts:
-                    installed = self._wait_installed(sid, path, response, should_stop)
-                    if not installed:
-                        self.receipts.pop(sid, None)
-                        _ACCEPTED_PATHS.pop(sid, None)
-                        if installed is None:
-                            if retry_at is None:
-                                pending.append((sid, path, time.monotonic() + _RETRY_DELAY))
-                                logging.info('Queued one end-of-batch retry for %s', sid)
-                            else:
-                                logging.warning('Retry exhausted for %s', sid)
+                current_path = (paths_snapshot[sid] if paths_snapshot is not None
+                                else by_id[sid].paths)
+                try:
+                    cached = _ACCEPTED_PATHS.get(sid)
+                    if retry_at is not None or (
+                            paths_snapshot is not None and cached and cached != tuple(current_path)):
+                        # The OPS snapshot may precede our last POST, or a system
+                        # reroute may have superseded it. Recheck before retrying.
+                        check = self.client.get_json(f'/services/{sid}/path')
+                        if check.get('code') in (2001, 2002):
+                            self.submission_stop_code = check['code']
+                            break
+                        if check.get('code') != 0:
                             continue
+                        current_path = tuple(seg['id'] for seg in check['data']['segments']
+                                             if seg['type'] == 'link')
+                        if cached != current_path:
+                            _ACCEPTED_PATHS.pop(sid, None)
+                    if tuple(current_path) == tuple(path.link_ids) or (
+                            paths_snapshot is None and cached == tuple(path.link_ids)):
+                        continue
+                except (RequestException, KeyError, TypeError, ValueError) as error:
+                    logging.warning('Could not verify conflicting path for %s: %s', sid, error)
+                    continue
+                if not getattr(self.client, "uses_operation_scheduler", False):
+                    if not self._wait_cache_ready(should_stop, should_interrupt):
                         break
-                    _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
-            except (RequestException, RuntimeError) as error:
-                logging.warning('Route submission error for %s: %s', sid, error)
-                if (isinstance(error, RequestException)
-                        and (not isinstance(error, HTTPError) or error.response is None
-                             or error.response.status_code >= 500)):
-                    # Never issue another POST while the outcome of this POST is unknown.
-                    logging.warning('Confirming POST with unknown outcome for %s', sid)
-                    if not self._wait_installed(sid, path, {}, should_stop):
-                        _ACCEPTED_PATHS.pop(sid, None)
+                try:
+                    if should_stop() or should_interrupt():
                         break
-                    _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
-                    self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
+                    logging.info('Route submission: service=%s priority=%s qosMeet=%s '
+                                 'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
+                                 by_id[sid].qos_meet, work[sid], path.link_ids)
+                    request_id = None if retry_at is not None else (request_ids or {}).get(sid)
+                    response = self._submit(by_id[sid], path, request_id=request_id)
+                    code = response.get('code')
+                    if code == 0:
+                        related.clear()
+                    if code == 2003:
+                        logging.warning('Skipping %s: path already changing', sid)
+                        continue
+                    if code in (2001, 2002):
+                        self.submission_stop_code = code
+                        break
+                    if sid in self.receipts:
+                        installed = self._wait_installed(sid, path, response, should_stop)
+                        if not installed:
+                            self.receipts.pop(sid, None)
+                            _ACCEPTED_PATHS.pop(sid, None)
+                            if installed is None:
+                                if retry_at is None:
+                                    pending.append((sid, path, time.monotonic() + _RETRY_DELAY))
+                                    logging.info('Queued one end-of-batch retry for %s', sid)
+                                else:
+                                    logging.warning('Retry exhausted for %s', sid)
+                                continue
+                            break
+                        _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                except (RequestException, RuntimeError) as error:
+                    logging.warning('Route submission error for %s: %s', sid, error)
+                    if (isinstance(error, RequestException)
+                            and (not isinstance(error, HTTPError) or error.response is None
+                                 or error.response.status_code >= 500)):
+                        # Never issue another POST while the outcome of this POST is unknown.
+                        logging.warning('Confirming POST with unknown outcome for %s', sid)
+                        if not self._wait_installed(sid, path, {}, should_stop):
+                            _ACCEPTED_PATHS.pop(sid, None)
+                            break
+                        _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
+                        self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
         return dict(self.receipts)
 
 

@@ -31,6 +31,7 @@ class AgentGeneration:
 
     async def stop(self, timeout: float = 15.0):
         """Stop one generation and release all of its simulation resources."""
+        self.sim_client.stop_service_operations()
         self.resctl_agent.stop()
         resctl_executor = self.executors["resctl"]
         active = tuple(getattr(resctl_executor, "active", ()))
@@ -51,7 +52,7 @@ async def create_agent_generation(
         controller: "SingleProcessController",
         generation: str,
 ) -> AgentGeneration:
-    sim_client = SimClient()
+    sim_client = SimClient(use_operation_scheduler=True)
     ops_agent = None
     resctl_agent = None
     try:
