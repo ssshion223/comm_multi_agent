@@ -1,5 +1,6 @@
 """In-memory integration check. No network, evaluator, or future path labels."""
 import asyncio
+import sys
 import os
 os.environ.setdefault("SIM_TOKEN", "offline-test")
 from pathlib import Path
@@ -34,7 +35,7 @@ class Peer:
 
     async def call(self, msg, **kwargs):
         result = await self.executor.dispatch(json.loads(json.dumps(msg)))
-        assert result["status"] in ("accept", "success"), result.get("error")
+        assert result["status"] in ("accept", "success", "interrupted"), result.get("error")
         return result
 
 
@@ -126,13 +127,24 @@ def inject(api, e, index):
     api.wf.network_sensor.event_queue.put([event])
 
 
+class SimClock:
+    def __init__(self, api):
+        self.api = api
+        self.offset = 0.
+
+    def monotonic(self):
+        return 10000. + self.api.time + self.offset
+
+    def sleep(self, seconds):
+        self.offset += max(seconds, 1e-6)
+
+
 async def replay(script="script-04"):
     wf, api, flow = setup()
     events = read(f"scripts/{script}.json")
     submit._ACCEPTED_PATHS.clear()
     submit._CONFIRMED_AT.clear()
-    t0 = time.monotonic()
-    clock = SimpleNamespace(monotonic=lambda: t0 + api.time, sleep=lambda _: None)
+    clock = SimClock(api)
     with patch.object(submit, "time", clock):
         await flow.network_initialize()
         print("initial POSTs", len(api.posts), flush=True)
@@ -164,4 +176,4 @@ async def replay(script="script-04"):
 
 
 if __name__ == "__main__":
-    asyncio.run(replay())
+    asyncio.run(replay(sys.argv[1] if len(sys.argv)>1 else "script-04"))

@@ -21,6 +21,8 @@ class OrchestrateGraphState(TypedDict):
     assigned_services: list[str] | None
     report_job_submitted: bool
     ack_seq: int | None
+    confirmed_changes: dict
+    follow_up: bool
     submission_interrupted: bool
     error: str | None
 

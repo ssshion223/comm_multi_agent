@@ -2,6 +2,8 @@
 
 基于 30.9564 对应的 Optimize 算法，无预测评分模块。保留原全局规划，新增变更去重、局部修复、全局复核和确认日志。
 
+本地修改的五项调度策略、反馈参数、回放验证和适用限制见 [初始化与抢占调度](OPTIMISE_300S.md)。
+
 ## Linux 同机启动
 
 1. 用独立目录解压，在已安装 requirements.txt 的环境运行。先确认旧版进程由其所有者正常退出，9001、9002、9003 均可用。不要用旧 run_nolog.sh，不要覆盖还在运行的代码。
@@ -11,4 +13,4 @@
 
 ## 本机离线验证
 
-在原 test/optimize_event 下执行 python -B replay_local.py、python -B check_burst.py、python -B check_burst.py --partition、python -B check_http.py --stress。依赖相邻 test/logs/data/scenarios 下的场景，压缩包不含场景。HTTP 测试使用模拟网关。回放使用初始第一路径、新增业务初始空路径和模拟确认，不代表真实网络业务得分。
+在本项目根目录执行 python -B replay_local.py、python -B check_burst.py、python -B check_burst.py --partition、python -B check_http.py --stress。依赖相邻 test/logs/data/scenarios 下的场景，压缩包不含场景。HTTP 测试使用模拟网关。回放使用初始第一路径、新增业务初始空路径和模拟确认，不代表真实网络业务得分。

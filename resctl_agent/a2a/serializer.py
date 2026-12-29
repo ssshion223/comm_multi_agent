@@ -40,6 +40,7 @@ def decode_input(data: dict) -> RoutingState:
                 for sid, service in data['services'].items()}
     state = RoutingState(network_topo=topology, clusters_graph=clusters,
                          link_res=dict(data['link_res']), services=services)
+    state["startup_remaining"] = float(data.get("startup_remaining") or 0)
     state["impacts"] = data.get("impacts") or {}
     if 'fallback_options' in data:
         state['fallback_options'] = {k: _integer(v)

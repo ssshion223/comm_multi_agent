@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from replay_local import setup, read, submit, inject
+from replay_local import setup, read, submit, inject, SimClock
 from resctl_agent.routing.repair import scope
 from resctl_agent.routing.quality import Quality
 from resctl_agent.routing.workflow import Invalidation
@@ -15,7 +15,7 @@ from resctl_agent.a2a.serializer import decode_input
 
 async def run(primary="L00093", secondary="L00122"):
     wf, api, flow = setup()
-    clock = SimpleNamespace(monotonic=lambda: 1000000 + api.time, sleep=lambda _: None)
+    clock = SimClock(api)
     submit._ACCEPTED_PATHS.clear()
     submit._CONFIRMED_AT.clear()
     with patch.object(submit, "time", clock):

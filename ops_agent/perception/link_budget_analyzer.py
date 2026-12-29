@@ -190,7 +190,7 @@ class LinkBudgetAnalyzer:
         self._qos_thread = Thread(target=retry, name="service_qos_retry", daemon=True)
         self._qos_thread.start()
 
-    def service_event_update(self, event_list: list[dict], client):
+    def service_event_update(self, event_list: list[dict], client, deferred=None):
         updated_service_ids: list[str] = []
         for event in event_list:
             event_type = event["type"]
@@ -200,15 +200,20 @@ class LinkBudgetAnalyzer:
             status = event["payload"]["status"]
             is_running = status == "running"
 
-            if service_id in self.services:
+            service = self.services.get(service_id)
+            # A busy read on one path must not discard the rest of the event batch.
+            refresh = is_running and (not service or not service.status or not service.paths
+                                      or event["payload"].get("pathChanged"))
+            if refresh:
+                service_res = client.get_json(path=f"/services/{service_id}")
+                if service_res.get("code") == 2003 and deferred is not None:
+                    deferred.append(event)
+                    logging.info("Deferred busy service detail: %s", service_id)
+                    continue
+            if service:
                 with self.services_lock:
-                    service = self.services[service_id]
-                    resumed = is_running and not service.status
                     service.status = is_running
-                if is_running and (event["payload"].get("pathChanged") or resumed or not service.paths):
-                    service_res = client.get_json(
-                        path=f"/services/{service_id}"
-                    )
+                if refresh:
                     service_path = service_res["data"]["path"]
                     paths = [
                         segment["id"]
@@ -226,9 +231,6 @@ class LinkBudgetAnalyzer:
                     updated_service_ids.append(service_id)
             else:
                 if is_running:
-                    service_res = client.get_json(
-                        path=f"/services/{service_id}"
-                    )
                     service_data = service_res["data"]
                     requirement = service_data.get("requirement") or {}
                     service_path = service_data["path"]

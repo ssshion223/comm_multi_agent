@@ -85,6 +85,8 @@ class OpsSnapshot:
     services: dict[str, Service]
     impact_seq: int = 0
     impacts: dict[str, list[str]] | None = None
+    startup_remaining: float = 0.0
+    refresh_pending: bool = False
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):

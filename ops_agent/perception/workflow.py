@@ -27,6 +27,8 @@ class PerceptionWorkflow:
             topo, links, details = self.network_sensor.initial_data
             self.topology_manager.load_data(topo, links)
             services = self.link_budget_analyzer.load_services(self.topology_manager.topology, details)
+            if self.network_sensor.started_at is not None:
+                self.link_budget_analyzer.feedback.started_at = self.network_sensor.started_at
             self.network_sensor.initial_data = None
             self.topology_manager.bind_uav_masters(services)
             self._initial_ready = True
@@ -43,6 +45,18 @@ class PerceptionWorkflow:
             self.link_budget_analyzer.start_qos_retry(self.network_sensor.client)
             self.network_sensor.start_event_poll()
             logging.info("OPS data loaded; QoS retry and event polling started")
+
+    async def confirm_installed(self, changes):
+        """Use read-back results even when the pathChanged echo is delayed."""
+        async with self._sync_lock:
+            analyzer = self.link_budget_analyzer
+            with analyzer.services_lock:
+                for sid, entry in changes.items():
+                    svc = analyzer.services.get(sid)
+                    if (svc and svc.status and list(svc.paths) == entry["before"]
+                            and entry["before"] != entry["after"]):
+                        svc.paths = list(entry["after"])
+                        svc.cooldown, svc.stable_path, svc.qos_meet = True, False, None
 
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
@@ -71,16 +85,16 @@ class PerceptionWorkflow:
             events = others + list(updates.values())
             self._retry_events = events
             self.topology_manager.topo_event_update(events)
+            deferred = []
             updated_service_ids = self.link_budget_analyzer.service_event_update(
-                events,
-                self.network_sensor.client,
+                events, self.network_sensor.client, deferred
             )
             if updated_service_ids:
                 self.topology_manager.bind_uav_masters(
                     self.link_budget_analyzer.services_snapshot(),
                     service_ids=updated_service_ids,
                 )
-            self._retry_events = []
+            self._retry_events = deferred
             return {"sync_net_state": True, "error": None}
         except Exception:
             raise RuntimeError("sync net state failed")
@@ -98,6 +112,8 @@ class PerceptionWorkflow:
             # only test services are candidates for downstream route planning.
             seq, impacts = self.impacts.snapshot()
             snapshot = OpsSnapshot(impact_seq=seq, impacts=impacts,
+                refresh_pending=bool(self._retry_events),
+                startup_remaining=self.link_budget_analyzer.feedback.remaining(),
                 link_res=dict(self.link_budget_analyzer.residual_bw),
                 network_topo=self.topology_manager.topology,
                 clusters_graph=self.topology_manager.cluster_graph,

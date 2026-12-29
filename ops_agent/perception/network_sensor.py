@@ -5,11 +5,30 @@ import queue
 from http_utility import SimClient
 from threading import Thread
 from requests.exceptions import HTTPError
-# from ..data_class import Event, QoS, Service
+
+
+def classify_events(events, known):
+    """Return (wake orchestrator, invalidations) without preempting on self echoes."""
+    wake, changes = False, set()
+    for event in events:
+        if path_echo(event, known):
+            continue
+        wake = True
+        payload = event["payload"]
+        if (payload.get("event") == "link_down" or payload.get("state") == "offline"
+                or event["type"] == "service_state_changed"):
+            # A full yield supersedes any individual stale-link markers.
+            return True, {"*"}
+        if payload.get("event") == "param_change":
+            changes.add(payload["linkId"])
+    return wake, changes
+
+
 class NetworkSensor:
     def __init__(self):
         self.client = SimClient()
         self.initial_data = None
+        self.started_at = None
         self._thread: Thread | None = None
         self._cursor = 0
         self.known = lambda: ()
@@ -34,6 +53,10 @@ class NetworkSensor:
                     f"topology acquisition failed: "
                     f"code={topo_res['code']}, msg={topo_res.get('msg')}"
                 )
+            # Use only timestamps exposed by the public simulator API. Anchor
+            # the fallback before the expensive per-service acquisition.
+            if self.started_at is None:
+                self.started_at = time.monotonic()
             link_res = self.client.get_json(path=links_path)
             service_res = self.client.get_json(path=services_path)
             if any(
@@ -41,6 +64,15 @@ class NetworkSensor:
                 for response in (topo_res, link_res, service_res)
             ):
                 raise RuntimeError("Links or services unavailable")
+            for reply in (topo_res, link_res, service_res):
+                t0 = reply["data"].get("t0TsUs") or reply.get("t0TsUs")
+                stamp = reply.get("tsUs")
+                if t0 and stamp and 0 < int(t0) <= int(stamp):
+                    self.started_at = time.monotonic() - (int(stamp) - int(t0)) / 1e6
+                    logging.info("Startup clock source=simulator")
+                    break
+            else:
+                logging.info("Startup clock source=first_ready_topology")
             self._cursor = int(topo_res["tsUs"])
             service_ids: list[str] = [service["serviceId"] for service in service_res["data"]["services"]]
             service_details = self.client.get_json_many(path="/services", ids=service_ids)
@@ -176,17 +208,7 @@ class NetworkSensor:
                     logging.info("EVENT_POLL count=%d raw=%d changed=%d", polls, len(response["events"]), len(events))
                 if events:
                     self.event_queue.put(events)
-                    known = self.known()
-                    needs_orchestrator = any(not path_echo(event, known) for event in events)
-                    urgent = any(
-                        (e["type"] == "link_state_changed" and e["payload"]["event"] in ("link_down", "param_change"))
-                        or (e["type"] == "node_state_changed" and e["payload"].get("state") == "offline")
-                        or (e["type"] == "service_state_changed" and not path_echo(e, known))
-                        for e in events
-                    )
-                    dirty = {obj for e in events for k in ("linkId", "serviceId", "nodeId")
-                             if (obj := e["payload"].get(k))}
-                    self._notifier(needs_orchestrator, dirty if urgent else set())
+                    self._notifier(*classify_events(events, self.known()))
                 self._cursor = int(response["nextSinceTsUs"])
             except Exception:
                 logging.warning("Event poll failed", exc_info=True)

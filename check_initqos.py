@@ -1,37 +1,16 @@
-"""Regression checks for the init/QoS repair version.
-
-Covers:
-  * initial routes are posted before waiting for per-service installations;
-  * an event no longer discards the whole batch, only routes touching changed objects.
-"""
+"""Integration checks for bounded initialization and interrupt/resume."""
 import asyncio
-import time
-from types import SimpleNamespace
 from unittest.mock import patch
-
-from replay_local import setup, path_data
-from ops_agent.a2a.serializer import serialize as serialize_ops
-from resctl_agent.a2a.serializer import decode_input
+from config.rollout import INITIAL_WINDOW, MAX_WINDOW
+from replay_local import setup, path_data, SimClock
 from resctl_agent.routing import route_submitter as submit
-from resctl_agent.routing.workflow import RoutingWorkflow
 
 
-async def initial_state():
-    wf, api, _flow = setup()
-    result = await wf.perception_sync_net_state()
-    data = decode_input(serialize_ops(result["snapshot"]))
-    rw = RoutingWorkflow(api)
-    state = rw._initial_state(data)
-    state.update(rw._path_finder(state))
-    state.update(rw._route_planner(state))
-    return wf, api, state
-
-
-async def check_initial_batch_is_posted_before_confirmation():
+async def check_window():
     wf, api, flow = setup()
     posts, pending, next_id = [], {}, [0]
     first_get_after = [None]
-    original_get, original_post = api.get_json, api.post_json
+    original_get = api.get_json
 
     def post(path, body):
         sid = path.split("/")[2]
@@ -40,6 +19,7 @@ async def check_initial_batch_is_posted_before_confirmation():
         pid = f"S{next_id[0]:04d}"
         pending[sid] = {"path": path_data([s["id"] for s in body["segments"]], pid),
                         "polls": 0}
+        assert len(pending) <= MAX_WINDOW
         return dict(code=0, data=dict(pathId=pid, result="accepted"))
 
     def get(path):
@@ -57,37 +37,47 @@ async def check_initial_batch_is_posted_before_confirmation():
     api.post_json, api.get_json = post, get
     submit._ACCEPTED_PATHS.clear()
     submit._CONFIRMED_AT.clear()
-    clock = SimpleNamespace(monotonic=lambda: 1000.0, sleep=lambda _: None)
+    clock = SimClock(api)
     with patch.object(submit, "time", clock):
         await flow.network_initialize()
     print("initial fast path posts", len(posts), "first GET after", first_get_after[0])
     assert len(posts) > 1
-    assert first_get_after[0] == len(posts), "GET confirmation started before all POSTs"
+    assert first_get_after[0] == INITIAL_WINDOW - 1 < len(posts)
+    assert not pending
 
 
-async def check_interrupt_keeps_unaffected_routes():
-    wf, api, state = await initial_state()
+async def check_interrupt():
+    wf, api, flow = setup()
     submit._ACCEPTED_PATHS.clear()
     submit._CONFIRMED_AT.clear()
-    baseline = submit.RouteSubmitter.run(state, api)["modified_service_ids"]
-    assert len(baseline) > 1, baseline
-    target = next(iter(baseline))
-    wf, api, state = await initial_state()
-    submit._ACCEPTED_PATHS.clear()
-    submit._CONFIRMED_AT.clear()
-    receipts = submit.RouteSubmitter.run(
-        state, api, should_interrupt=lambda: True,
-        blocks=lambda sid, path, old: sid == target)["modified_service_ids"]
-    print("interrupt continuation", "baseline", len(baseline),
-          "with-event", len(receipts), "deferred", target)
-    assert target not in receipts
-    assert len(receipts) >= len(baseline) - 1
-    assert len(receipts) > 1, "event still discarded the rest of the batch"
+    router = flow.resctl_client.executor.resctl_agent.routing_workflow
+    old_post = api.post_json
+
+    def post(path, body):
+        response = old_post(path, body)
+        if len(api.posts) == 1:
+            router.interrupt.invalidate(["*"])
+        return response
+
+    api.post_json = post
+    with patch.object(submit, "time", SimClock(api)):
+        first = await flow.network_initialize()
+        assert first["follow_up"] and len(api.posts) == len(router.rollout.active) == 1
+        sid = api.posts[0][1]
+        assert not first["assigned_services"]
+        result = await flow.event_update()
+        for _ in range(2):
+            if not result.get("follow_up"):
+                break
+            result = await flow.event_update()
+        assert not router.rollout.active
+        assert len(api.posts) > 1 and sum(s == sid for _, s in api.posts) == 1
+        print("preempted after one POST, total after resume", len(api.posts))
 
 
 async def main():
-    await check_initial_batch_is_posted_before_confirmation()
-    await check_interrupt_keeps_unaffected_routes()
+    await check_window()
+    await check_interrupt()
 
 
 if __name__ == "__main__":

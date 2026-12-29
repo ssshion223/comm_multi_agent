@@ -1,4 +1,6 @@
 import asyncio
+import time
+from config.rollout import STARTUP, STEADY
 import logging
 import os
 
@@ -52,12 +54,27 @@ class OrchestratorAgent:
             self.orchestrate_workflow.resctl_dispatcher.invalidate(urgent)
         self.replan.set()
 
+    @staticmethod
+    def _interval(result, elapsed):
+        if not result or result.get("error"):
+            return 3.
+        if result.get("follow_up"):
+            return .5
+        snapshot = result.get("ops_snapshot") or {}
+        if snapshot.get("refresh_pending"):
+            return 1.
+        if snapshot.get("impacts"):
+            return 3.
+        period = STARTUP.review if snapshot.get("startup_remaining", 0) > 0 else STEADY.review
+        return max(1., period - elapsed)
+
     async def run_plans(self):
+        started = time.monotonic()
         async with self.event_lock:
             initial = await self.network_initialize()
         # Never interrupt a submission for a timer. An actual event can wake
         # us immediately, even during the short post-repair settling window.
-        interval = 3.0 if ((initial or {}).get("ops_snapshot") or {}).get("impacts") else 45.0
+        interval = self._interval(initial, time.monotonic() - started)
         while self.switch_id is None:
             try:
                 await asyncio.wait_for(self.replan.wait(), timeout=interval)
@@ -69,9 +86,9 @@ class OrchestratorAgent:
                 self.replan.clear()
                 self.orchestrate_workflow.resctl_dispatcher.reset_changes()
                 try:
+                    started = time.monotonic()
                     result = await self.orchestrate_workflow.event_update()
-                    focused = (result.get("ops_snapshot") or {}).get("impacts")
-                    interval = 3.0 if focused or result.get("error") else 45.0
+                    interval = self._interval(result, time.monotonic() - started)
                 except Exception:
                     logging.exception("Event planning failed, retrying with a fresh snapshot")
                     self.replan.set()

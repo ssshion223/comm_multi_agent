@@ -51,7 +51,7 @@ class ResctlDispatcher:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _send_plan_path_cmd(self, state, batch):
-        # Resctl waits for each installation before the next POST.
+        # Resctl can yield an in-flight window to a newer snapshot.
         return await self.resctl_client.call({
             "type": "PLAN_PATH",
             "payload": {"opsSnapshot": state.get("ops_snapshot"), "batch": batch,

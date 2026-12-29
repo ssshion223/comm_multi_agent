@@ -64,16 +64,24 @@ class SimClient:
         response.raise_for_status()
         return response.json()
     
+    def probe_path(self, path):
+        # Bound the time a stalled read can keep an urgent event waiting.
+        return self.get_json(path, timeout=2.)
+
+    def post_path(self, path, body):
+        # On timeout the rollout retains the ticket and probes via GET.
+        return self.post_json(path, body, timeout=3.)
+
     def post_json(self,
                   path: str,
-                  body: dict
+                  body: dict, *, timeout: float | None = None
                   ):
         url = self._base_url + "/" + path.lstrip("/")
         session = self._get_session()
         response = session.post(
             url=url,
             json=body,
-            timeout=self._timeout
+            timeout=self._timeout if timeout is None else timeout
         )
         if response.status_code in (401, 403):
             logging.error("SIM_AUTH_FAILED HTTP %d on %s; check SIM_TOKEN and SIM_AGENT_ID",

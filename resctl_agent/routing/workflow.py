@@ -3,6 +3,7 @@ from ..data_class import RoutingState
 from threading import Event
 from .fallback_planner import FallbackPlanner
 from .repair import scope
+from .rollout import Rollout
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
 from .state import RoutingGraphState
@@ -10,7 +11,7 @@ from .route_submitter import JsonTransport, RouteSubmitter
 
 
 class Invalidation:
-    """A batch can finish at most one independent installation after an update."""
+    """Invalidate unsent work. The next invocation inherits outstanding installs."""
     def __init__(self):
         self.clear()
 
@@ -26,6 +27,9 @@ class Invalidation:
     def is_set(self):
         return bool(self.changed)
 
+    def emergency(self):
+        return "*" in self.changed
+
     def blocks(self, sid, path, old):
         changed = self.changed
         return ("*" in changed or sid in changed or not changed.isdisjoint(path.link_ids)
@@ -39,6 +43,7 @@ class RoutingWorkflow:
         self.client = client
         self.stopping = Event()
         self.interrupt = Invalidation()
+        self.rollout = Rollout()
         self.graph = self._build_graph()
 
     def _path_finder(self, state: RoutingGraphState) -> dict:
@@ -54,7 +59,8 @@ class RoutingWorkflow:
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
         return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
-                                  blocks=self.interrupt.blocks,
+                                  blocks=self.interrupt.blocks, emergency=self.interrupt.emergency,
+                                  rollout=self.rollout,
                                   initial=bool(state.get("initialization", False)))
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
@@ -87,9 +93,10 @@ class RoutingWorkflow:
         return builder.compile()
 
     def _initial_state(self, data: RoutingState) -> RoutingGraphState:
-        data = scope(data)
+        data = scope(self.rollout.freeze(data))
         state = RoutingGraphState(
             impacts=data.get("impacts") or {},
+            startup_remaining=data.get("startup_remaining", 0.),
             initialization=bool(data.get("initialization", False)),
             network_topo=data["network_topo"],
             clusters_graph=data["clusters_graph"],

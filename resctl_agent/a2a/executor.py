@@ -74,6 +74,8 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 }, "error": None}
             return {"status": "interrupted" if interrupt.is_set() else "success", "payload": {
                 "assigned_services": list(result["modified_service_ids"]),
+                "confirmed_changes": result.get("confirmed_changes", {}),
+                "follow_up": result.get("follow_up", False),
             }, "error": None}
         except Exception as error:
             return {"status": "failed", "payload": None,

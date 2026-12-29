@@ -3,9 +3,8 @@ from dataclasses import dataclass, field
 import logging
 import time
 
-SAMPLE_PERIOD = 12
-COOLDOWN = 75
-REPLAN_GAP = 45
+from math import isfinite
+from config.rollout import STARTUP_SECONDS, STARTUP, STEADY
 
 
 @dataclass
@@ -29,6 +28,10 @@ def severity(actual, req):
     """Worst violation; a missing observation is not a QoS failure."""
     checks = (('avgDelayMs', req.delay_ms + 1), ('jitterMs', req.jitter_ms),
               ('packetLossRate', req.packet_loss_rate), ('errPct', req.ber * 100))
+    if any(not isfinite(float(actual[k])) or float(actual[k]) < 0
+           for k in ("avgDelayMs", "jitterMs", "packetLossRate", "errPct", "effBwBps")
+           if actual.get(k) is not None):
+        return None
     ratios = [float(actual[k]) / max(float(limit), 1e-12)
               for k, limit in checks if actual.get(k) is not None]
     if actual.get('effBwBps') is not None:
@@ -48,6 +51,15 @@ class ReceiverFeedback:
         self.records = {}
         self.mismatches = {}
         self.last_trigger = -1e9
+        self.started_at = time.monotonic()
+        self.last_sample = {}
+
+    def remaining(self, now=None):
+        now = time.monotonic() if now is None else now
+        return max(0., min(STARTUP_SECONDS, STARTUP_SECONDS - (now - self.started_at)))
+
+    def policy(self, now):
+        return STARTUP if self.remaining(now) else STEADY
 
     def observe(self, svc, data, now):
         if not svc.status or data.get('status') != 'running':
@@ -59,6 +71,7 @@ class ReceiverFeedback:
         level = severity(data.get('actual') or {}, svc.requirement)
         if level is None:
             return False
+        policy = self.policy(now)
         h = self.records.setdefault(svc.service_id, History())
         stamp = int(data.get('tsUs') or now * 1e6)
         if stamp <= h.stamp:
@@ -67,7 +80,7 @@ class ReceiverFeedback:
         if links != h.path:
             if h.path and h.failures >= 2:
                 h.attempts += 1
-                h.retry_after = now + 180
+                h.retry_after = now + policy.switch_backoff
             h.path, h.since = links, now
             h.successes = 0
             h.next_probe = 0.
@@ -91,6 +104,7 @@ class ReceiverFeedback:
         entry['seen'] = now
         entry['samples'] = entry.get('samples', 0) + 1
         h.metrics = {k:x for k,x in h.metrics.items() if now-x['seen'] < 240}
+        entry['severity'] = h.severity
         svc.path_history = {k:dict(x, confidence=min(1., x['samples']/3) *
                                  (1-(now-x['seen'])/240)) for k,x in h.metrics.items()}
         if h.failures >= 3 or (h.failures >= 2 and h.severity >= .60):
@@ -100,8 +114,8 @@ class ReceiverFeedback:
         h.failed = {k:v for k,v in h.failed.items() if now - v[0] < 240}
         svc.path_penalties = {k:v * (1 - (now-t)/240) for k,(t,v) in h.failed.items()}
         svc.stable_path = h.samples >= 2 and not h.failures and h.severity < .2
-        svc.cooldown = now - h.since < COOLDOWN or h.attempts >= 2
-        # Severe measured outage on a new route should not wait 75 seconds.
+        svc.cooldown = now - h.since < policy.cooldown or h.attempts >= 2
+        # Severe measured outage on a new route can bypass the normal cooldown.
         # Require two distinct samples and keep the per-path retry ceiling.
         urgent = h.failures >= 2 and h.severity >= .60 and h.attempts < 2
         if urgent:
@@ -112,19 +126,30 @@ class ReceiverFeedback:
 
     def sample(self, analyzer, client, now=None):
         with analyzer.services_lock:
-            ids = sorted(s.service_id for s in analyzer.services.values()
-                         if s.category == 'test' and s.status)
+            clock = time.monotonic() if now is None else now
+            policy = self.policy(clock)
+            ids = []
+            for s in analyzer.services.values():
+                if s.category != "test" or not s.status:
+                    continue
+                interval = policy.unhealthy if s.qos_meet is False or not s.paths else policy.healthy
+                if clock - self.last_sample.get(s.service_id, -1e9) >= interval:
+                    ids.append(s.service_id)
+            ids.sort(key=lambda sid: (analyzer.services[sid].qos_meet is not False, sid))
         dirty = []
         for sid in ids:
             if analyzer._qos_stop.is_set():
                 return False
             try:
+                self.last_sample[sid] = time.monotonic() if now is None else now
                 res = client.get_json(path='/services/' + sid)
                 if res.get('code') in (2001, 2002):
                     return False
                 data = res.get('data') or {}
                 if res.get('code') or data.get('serviceId') != sid:
                     continue
+                if not data.get("tsUs") and res.get("tsUs"):
+                    data = {**data, "tsUs": res["tsUs"]}
                 with analyzer.services_lock:
                     svc = analyzer.services.get(sid)
                     if svc:
@@ -145,17 +170,18 @@ class ReceiverFeedback:
             except Exception:
                 logging.warning('QoS sample unavailable for %s', sid, exc_info=True)
         clock = time.monotonic() if now is None else now
-        gap = 12 if any(self.records[s].severity >= .60 for s in dirty) else REPLAN_GAP
+        policy = self.policy(clock)
+        gap = 2 * policy.unhealthy if any(self.records[s].severity >= .60 for s in dirty) else policy.review
         if dirty and clock - self.last_trigger >= gap:
             for sid in dirty:
                 h = self.records[sid]
-                h.next_probe = clock + (24 if h.severity >= .60 else min(300, 30 * h.failures))
+                h.next_probe = clock + (2 * policy.unhealthy if h.severity >= .60 else policy.retry_limit)
             self.last_trigger = clock
             return True
         return False
 
     def run(self, analyzer, client):
-        while not analyzer._qos_stop.wait(SAMPLE_PERIOD):
+        while not analyzer._qos_stop.wait(1):
             if self.sample(analyzer, client) and analyzer.on_qos_changed:
                 analyzer.on_qos_changed()
 
