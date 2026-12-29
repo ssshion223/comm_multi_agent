@@ -16,6 +16,11 @@ ROLES = ("ops", "resctl", "orchestrator")
 
 
 def main():
+    if hasattr(os, "setsid"):
+        try:
+            os.setsid()
+        except OSError:
+            pass
     root = Path(__file__).resolve().parent
     env = os.environ.copy()
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")

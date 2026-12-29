@@ -78,4 +78,9 @@ async def supervise(module):
 
 
 if __name__ == "__main__":
+    if hasattr(os, "setsid"):
+        try:
+            os.setsid()
+        except OSError:
+            pass
     asyncio.run(supervise(sys.argv[1]))
