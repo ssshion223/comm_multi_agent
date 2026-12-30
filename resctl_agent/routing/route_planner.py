@@ -4,7 +4,7 @@ Link bandwidth is the residual capacity available before this planning batch.
 """
 from itertools import combinations
 from math import fsum, prod
-from config.configuration import route_priority_slack
+from http_utility.config import route_priority_slack
 
 from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult, stable_paths
 

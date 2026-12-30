@@ -3,7 +3,7 @@ from dataclasses import replace
 from .network_sensor import NetworkSensor
 import logging
 import time
-from config.configuration import metrics
+from http_utility.config import metrics
 from .topology_manager import TopologyManager
 from .link_budget_analyzer import LinkBudgetAnalyzer
 from .state import PerceptionGraphState

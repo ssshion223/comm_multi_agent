@@ -3,7 +3,7 @@ import logging
 import os
 import time
 from uuid import uuid4
-from config.configuration import metrics
+from http_utility.config import metrics
 
 from a2a_utility import AgentClient
 from .state import OrchestrateGraphState

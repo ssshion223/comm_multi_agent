@@ -5,7 +5,7 @@ import queue
 from uuid import uuid4
 
 from a2a_utility import create_agent_client
-from config.configuration import qos_poll_seconds
+from http_utility.config import qos_poll_seconds
 
 from .perception import PerceptionWorkflow
 from .report import ReportWorkflow

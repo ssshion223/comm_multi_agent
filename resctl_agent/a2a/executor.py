@@ -1,6 +1,6 @@
 """Dispatch resource-control A2A commands."""
 import asyncio
-from config.configuration import metrics
+from http_utility.config import metrics
 from a2a_utility import BaseAgentExecutor
 from a2a_utility.process_lifecycle import generation_status, request_restart, switch_id
 from ..body import ResctlAgent

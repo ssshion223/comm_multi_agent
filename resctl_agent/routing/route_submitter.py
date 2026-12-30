@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import uuid4
 import logging
 import time
-from config.configuration import metrics
+from http_utility.config import metrics
 from requests.exceptions import HTTPError, RequestException, Timeout
 
 from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult, stable_paths

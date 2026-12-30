@@ -1,7 +1,7 @@
 import json
 import logging
 import time
-from config.configuration import metrics, qos_failure_samples, qos_replan_cooldown
+from http_utility.config import metrics, qos_failure_samples, qos_replan_cooldown
 from pathlib import Path
 from threading import RLock, Event, Thread
 from copy import deepcopy

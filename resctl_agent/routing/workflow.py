@@ -1,7 +1,7 @@
 """LangGraph orchestration for protected and fallback routing."""
 from ..data_class import RoutingState
 from threading import Event, Lock
-from config.configuration import metrics
+from http_utility.config import metrics
 from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner

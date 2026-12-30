@@ -1,7 +1,7 @@
 import json
 import time
 import queue
-from config.configuration import metrics
+from http_utility.config import metrics
 from http_utility import SimClient
 from pathlib import Path
 from threading import Thread
@@ -21,8 +21,6 @@ class NetworkSensor:
         self._notifier = notifier
 
     def initial_acquire(self) -> bool:
-        if not metrics.run_id:
-            metrics.start("ops")
         topo_path = "/topology"
         links_path = "/links"
         services_path = "/services"
