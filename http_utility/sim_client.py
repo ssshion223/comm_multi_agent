@@ -3,6 +3,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from config.configuration import (
+    metrics,
     sim_base_url,
     sim_token,
     sim_agent_id
@@ -49,29 +50,45 @@ class SimClient:
                  *, timeout: float | None = None
                  ):
         self._wait_query_slot()
-        url = self._base_url + "/" + path.lstrip("/")
-        session = self._get_session()
-        response = session.get(
-            url=url,
-            params=params,
-            timeout=self._timeout if timeout is None else timeout
-        )
-        response.raise_for_status()
-        return response.json()
+        return self._request("GET", path, params=params, timeout=self._timeout if timeout is None else timeout)
     
     def post_json(self,
                   path: str,
                   body: dict
                   ):
+        return self._request("POST", path, json=body, timeout=self._timeout)
+
+    def _request(self, method, path, **kwargs):
         url = self._base_url + "/" + path.lstrip("/")
         session = self._get_session()
-        response = session.post(
-            url=url,
-            json=body,
-            timeout=self._timeout
-        )
-        response.raise_for_status()
-        return response.json()
+        send = session.get if method == "GET" else session.post
+        started = time.monotonic()
+        response = code = error = None
+        try:
+            response = send(url=url, **kwargs)
+            response.raise_for_status()
+            result = response.json()
+            if isinstance(result, dict):
+                code = result.get("code")
+            return result
+        except Exception as exc:
+            error = type(exc).__name__
+            if response is not None:
+                try:
+                    code = response.json().get("code")
+                except (ValueError, AttributeError):
+                    pass
+            raise
+        finally:
+            parts = path.split("?")[0].strip("/").split("/")
+            sid = parts[1] if len(parts) > 1 and parts[0] == "services" else None
+            if sid:
+                parts[1] = "{id}"
+            metrics.emit("http", method=method, endpoint="/" + "/".join(parts), sid=sid,
+                         purpose=metrics.purpose() or ("submit" if method == "POST" else "read"),
+                         request=(kwargs.get("json") or {}).get("requestId"),
+                         http=getattr(response, "status_code", None), code=code, error=error,
+                         ms=round((time.monotonic()-started)*1000, 3))
 
     def get_json_many(self, path: str, ids: list[str]) -> dict[str, dict]:
         futures = {

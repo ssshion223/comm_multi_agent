@@ -12,12 +12,13 @@ class OrchestrateWorkflow:
     def __init__(self, ops_client: AgentClient, resctl_client: AgentClient):
         self.supervisor = Supervisor()
         self.ops_dispatcher = OpsDispatcher(ops_client=ops_client)
-        self.resctl_dispatcher = ResctlDispatcher(resctl_client=resctl_client)
+        self.resctl_dispatcher = ResctlDispatcher(resctl_client, self.ops_dispatcher)
         self.recovery_planner = RecoveryPlanner()
         self.graph = self._build_graph()
         self.ops_client = ops_client
         self.resctl_client = resctl_client
         self.is_switching = lambda: False
+        self.resctl_dispatcher.is_switching = lambda: self.is_switching()
 
     async def _supervisor(self, state: OrchestrateGraphState):
         try:
@@ -81,6 +82,7 @@ class OrchestrateWorkflow:
             if response.get("status") in ("success", "interrupted"):
                 return {
                     "assigned_services": response["payload"]["assigned_services"],
+                    "report_job_submitted": bool(response.get("qos_only")),
                     "error": None
                 }
             if response.get("status") == "failed":
@@ -160,10 +162,11 @@ class OrchestrateWorkflow:
             raise InitializationError("initialization workflow did not complete")
         return result
 
-    async def event_update(self):
+    async def event_update(self, *, qos_only=False):
         try:
             return await self.graph.ainvoke({
                 "initialization": False,
+                "qos_only": qos_only,
                 "ops_initialized": True,
                 "ops_snapshot": None,
                 "assigned_services": None,

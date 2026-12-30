@@ -5,9 +5,10 @@ from typing import Protocol
 from uuid import uuid4
 import logging
 import time
+from config.configuration import metrics
 from requests.exceptions import HTTPError, RequestException, Timeout
 
-from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult
+from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlanningResult, stable_paths
 
 
 # Only cache paths after installation has been confirmed.
@@ -35,6 +36,48 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
         self.submission_stop_code: int | None = None
+        self.unconfirmed = False
+        self.pending_installation = None
+        self.disappeared = set()
+        self.sequence = 0
+
+    @staticmethod
+    def _idle_repairs(state):
+        """Validate changes against installed loads, including routes left untouched."""
+        topology = state["network_topo"]
+        services = state["services"]
+        free = dict(state["link_res"])
+        installed = {}
+        for sid, service in services.items():
+            if not service.status:
+                continue
+            node = service.src_node_id
+            installed[sid] = set()
+            for lid in state["service_paths_snapshot"][sid]:
+                link = topology.links.get(lid)
+                if not link or node not in (link.src_node_id, link.dst_node_id):
+                    logging.warning("Skipping QoS maintenance: unknown installed route for %s", sid)
+                    return set()
+                dst = link.dst_node_id if node == link.src_node_id else link.src_node_id
+                rid = topology.directed_key(lid, node, dst)
+                free[rid] = free.get(rid, 0) - service.requirement.bandwidth_bps
+                installed[sid].add(rid)
+                node = dst
+        allowed = set()
+        accepted = state["planning_result"].accepted
+        targets = set(state["qos_repair_ids"]) & accepted.keys() & installed.keys()
+        for sid in sorted(targets, key=lambda s: (-services[s].priority, s)):
+            path = accepted[sid]
+            if tuple(state["service_paths_snapshot"][sid]) == path.link_ids:
+                continue
+            demand = services[sid].requirement.bandwidth_bps
+            extra = set(path.resource_ids) - installed[sid]
+            if all(free.get(rid, 0) >= demand for rid in extra):
+                allowed.add(sid)
+                # Do not spend bandwidth released by a change that may not install.
+                for rid in extra:
+                    free[rid] -= demand
+        return allowed
 
     def _probe_before_post(self, sid, should_stop, should_interrupt):
         """Wait for two fast reads. Only cancellation can veto a POST."""
@@ -48,7 +91,7 @@ class RouteSubmitter:
             if remaining <= 0:
                 break
             try:
-                self.client.get_json(f'/services/{sid}/path',
+                metrics.get("probe", self.client, f'/services/{sid}/path',
                                      timeout=min(_PROBE_TIMEOUT, remaining))
             except Timeout:
                 fast = 0
@@ -99,6 +142,11 @@ class RouteSubmitter:
         attempts = 0
         while not should_stop():
             if time.monotonic() - started >= _CONFIRM_TIMEOUT:
+                self.unconfirmed = True
+                self.pending_installation = dict(service_id=service_id, path_id=expected_id,
+                                                 request=self.request_ids.get(service_id),
+                                                 links=tuple(path.link_ids))
+                metrics.emit("timeout", seq=self.sequence, sid=service_id, request=self.request_ids.get(service_id))
                 logging.warning('Stopping route batch: installation unconfirmed after %.1fs for %s',
                                 _CONFIRM_TIMEOUT, service_id)
                 return False
@@ -107,7 +155,7 @@ class RouteSubmitter:
                 break
             attempts += 1
             try:
-                response = self.client.get_json(f'/services/{service_id}/path')
+                response = metrics.get("confirm", self.client, f'/services/{service_id}/path')
             except HTTPError as error:
                 try:
                     response = error.response.json() if error.response is not None else {}
@@ -124,6 +172,8 @@ class RouteSubmitter:
                 links = tuple(segment['id'] for segment in data.get('segments', [])
                               if segment.get('type') == 'link')
                 if (expected_id is None or data.get('pathId') == expected_id) and links == tuple(path.link_ids):
+                    metrics.emit("installed", seq=self.sequence, sid=service_id, request=self.request_ids.get(service_id),
+                                 attempts=attempts, links=links)
                     logging.info('Path installed: service=%s pathId=%s elapsed=%.3fs',
                                  service_id, expected_id, time.monotonic() - started)
                     return True
@@ -135,7 +185,8 @@ class RouteSubmitter:
                                 service_id, expected_id, data.get('pathId'), links)
                 return None
             if response.get('code') == 1003:
-                logging.warning('Stopping submissions: service %s disappeared: %s',
+                self.disappeared.add(service_id)
+                logging.warning('Skipping disappeared service %s: %s',
                                 service_id, response)
                 return False
             if attempts == 1 or attempts % 10 == 0:
@@ -164,7 +215,10 @@ class RouteSubmitter:
                       fallback: FallbackPlanningResult | None = None,
                       paths_snapshot: Mapping[str, Sequence[str]] | None = None,
                       *, topology, affected_link_list: Sequence[str] = (),
-                      should_stop=lambda: False, should_interrupt=lambda: False) -> dict[str, dict]:
+                      affected_service_ids: Sequence[str] = (),
+                      idle_repairs=None,
+                      should_stop=lambda: False, should_interrupt=lambda: False,
+                      held=lambda sid, path: False) -> dict[str, dict]:
         """Submit the final protected and fallback routes."""
         self.result = None
         self.receipts = {}
@@ -181,6 +235,8 @@ class RouteSubmitter:
             if set(routes) - set(by_id):
                 raise ValueError('Planning result references unknown services')
         self.result = result
+        if idle_repairs is not None:
+            routes = {sid: path for sid, path in routes.items() if sid in idle_repairs}
         work = {sid: self._installation_work(by_id[sid], path, topology)
                 for sid, path in routes.items()}
         ordered_routes = sorted(routes.items(), key=lambda item: (
@@ -190,15 +246,16 @@ class RouteSubmitter:
             item[0],
         ))
         pending = deque((sid, path, None) for sid, path in ordered_routes)
-        # Promote only first attempts whose pre-plan path used an event link.
+        # A system reroute may already have removed the failed link from the snapshot.
         # Removing one entry at a time preserves the order of all other routes.
         affected = set(affected_link_list)
         related = deque()
-        if affected:
+        affected_ids = set(affected_service_ids)
+        if affected or affected_ids:
             for entry in pending:
                 sid = entry[0]
                 previous = paths_snapshot[sid] if paths_snapshot is not None else by_id[sid].paths
-                if not affected.isdisjoint(previous):
+                if sid in affected_ids or not affected.isdisjoint(previous):
                     related.append(entry)
         while pending:
             event_priority = bool(related)
@@ -210,6 +267,9 @@ class RouteSubmitter:
                 sid, path, retry_at = pending.popleft()
             if should_stop() or should_interrupt():
                 break
+            if held(sid, path):
+                logging.info('Deferring affected service until replanning: %s', sid)
+                continue
             if retry_at is not None:
                 while (remaining := retry_at - time.monotonic()) > 0:
                     if should_stop() or should_interrupt():
@@ -217,13 +277,27 @@ class RouteSubmitter:
                     time.sleep(min(remaining, 0.1))
             current_path = (paths_snapshot[sid] if paths_snapshot is not None
                             else by_id[sid].paths)
+            if idle_repairs is not None and not self._probe_before_post(sid, should_stop, should_interrupt):
+                break
             try:
+                if idle_repairs is not None:
+                    live = metrics.get("qos_recheck", self.client, f'/services/{sid}', timeout=2)
+                    if live.get('code') in (2001, 2002):
+                        self.submission_stop_code = live['code']
+                        break
+                    data = live.get("data") or {}
+                    links = tuple(s["id"] for s in (data.get("path") or {}).get("segments", ())
+                                  if s["type"] == "link")
+                    if (live.get("code") != 0 or data.get("status") != "running"
+                            or (data.get("actual") or {}).get("qosMeet") is not False
+                            or links != tuple(current_path)):
+                        continue
                 cached = _ACCEPTED_PATHS.get(sid)
-                if retry_at is not None or (
-                        paths_snapshot is not None and cached and cached != tuple(current_path)):
+                if idle_repairs is None and (retry_at is not None or (
+                        paths_snapshot is not None and cached and cached != tuple(current_path))):
                     # The OPS snapshot may precede our last POST, or a system
                     # reroute may have superseded it. Recheck before retrying.
-                    check = self.client.get_json(f'/services/{sid}/path')
+                    check = metrics.get("path_recheck", self.client, f'/services/{sid}/path')
                     if check.get('code') in (2001, 2002):
                         self.submission_stop_code = check['code']
                         break
@@ -239,17 +313,25 @@ class RouteSubmitter:
             except (RequestException, KeyError, TypeError, ValueError) as error:
                 logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                 continue
-            if not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
+            if idle_repairs is None and not event_priority and not self._probe_before_post(sid, should_stop, should_interrupt):
                 break
             try:
                 if should_stop() or should_interrupt():
                     break
+                if held(sid, path):
+                    logging.info('Deferring affected service after probe: %s', sid)
+                    continue
                 logging.info('Route submission: service=%s priority=%s qosMeet=%s '
                              'estimatedFlowCommands=%s links=%s', sid, by_id[sid].priority,
                              by_id[sid].qos_meet, work[sid], path.link_ids)
                 request_id = None if retry_at is not None else (request_ids or {}).get(sid)
+                request_id = request_id or f'route-{uuid4().hex}'
+                metrics.emit("post", seq=self.sequence, sid=sid, request=request_id, priority=by_id[sid].priority,
+                             meet=by_id[sid].qos_meet, old=current_path, new=path.link_ids,
+                             first_priority=event_priority, retry=retry_at is not None)
                 response = self._submit(by_id[sid], path, request_id=request_id)
                 code = response.get('code')
+                metrics.emit("post_result", seq=self.sequence, request=request_id, sid=sid, code=code)
                 if code == 0:
                     related.clear()
                 if code == 2003:
@@ -263,6 +345,8 @@ class RouteSubmitter:
                     if not installed:
                         self.receipts.pop(sid, None)
                         _ACCEPTED_PATHS.pop(sid, None)
+                        if sid in self.disappeared:
+                            continue
                         if installed is None:
                             if retry_at is None:
                                 pending.append((sid, path, time.monotonic() + _RETRY_DELAY))
@@ -281,6 +365,8 @@ class RouteSubmitter:
                     logging.warning('Confirming POST with unknown outcome for %s', sid)
                     if not self._wait_installed(sid, path, {}, should_stop):
                         _ACCEPTED_PATHS.pop(sid, None)
+                        if sid in self.disappeared:
+                            continue
                         break
                     _ACCEPTED_PATHS[sid] = tuple(path.link_ids)
                     self.receipts[sid] = {'code': 0, 'data': {'result': 'confirmed_after_transport_error'}}
@@ -288,8 +374,48 @@ class RouteSubmitter:
 
 
     @classmethod
+    def recheck(cls, pending, client=None):
+        """Replan after three consistent observations, without claiming POST success."""
+        owned = client is None
+        if owned:
+            from http_utility.sim_client import SimClient
+            client = SimClient()
+        sid = pending["service_id"]
+        previous = pending.pop("observed", None)
+        count = pending.pop("observations", 0)
+        try:
+            try:
+                reply = metrics.get("timeout_recheck", client, f"/services/{sid}/path", timeout=3)
+            except HTTPError as error:
+                reply = error.response.json() if error.response is not None else {}
+            code = reply.get("code")
+            if code in (2001, 2002, 1003):
+                _ACCEPTED_PATHS.pop(sid, None)
+                return code
+            data = reply.get("data") or {}
+            links = tuple(s["id"] for s in data.get("segments", []) if s["type"] == "link")
+            if (code == 0 and links == pending["links"] and
+                    (pending["path_id"] is None or pending["path_id"] == data.get("pathId"))):
+                _ACCEPTED_PATHS[sid] = links
+                return 0
+            if code == 0 and links and all(links):
+                observed = (data.get("pathId"), links)
+                pending["observed"] = observed
+                pending["observations"] = count + 1 if previous == observed else 1
+                if pending["observations"] >= 3:
+                    logging.warning("Stable alternate path after timeout for %s: %s", sid, links)
+                    _ACCEPTED_PATHS[sid] = links
+                    return "path_changed"
+        except (RequestException, ValueError, KeyError, TypeError):
+            logging.warning("Could not recheck pending route for %s", sid)
+        finally:
+            if owned:
+                client.close()
+        return None
+
+    @classmethod
     def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
-            should_interrupt=lambda: False) -> dict:
+            should_interrupt=lambda: False, held=lambda sid, path: False) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -298,14 +424,39 @@ class RouteSubmitter:
         else:
             owned = False
         try:
+            preferred, changed, missing = {}, [], []
+            if state.get('event_replan'):
+                preferred = stable_paths(state)
+                routes = state['all_routes']
+                changed = sorted(sid for sid, links in preferred.items()
+                                 if sid in routes and routes[sid].link_ids != links)
+                missing = sorted(preferred.keys() - routes.keys())
+                logging.info('Event plan: preferred=%d retained=%d planned_changes=%s unassigned=%s',
+                             len(preferred), len(preferred) - len(changed) - len(missing),
+                             changed, missing)
             submitter = cls(client)
+            submitter.sequence = state.get("plan_sequence", 0)
+            idle = cls._idle_repairs(state) if state.get("qos_only") else None
+            metrics.emit("plan", seq=submitter.sequence, priority=state["planning_result"].solver_info.get("priority_sum"),
+                         tradeoff=state["planning_result"].solver_info.get("priority_tradeoff", 0),
+                         accepted=len(state["planning_result"].accepted), fallback=len(state["fallback_result"].routes),
+                         preferred=len(preferred), changed=changed, missing=missing,
+                         idle_changes=sorted(idle) if idle is not None else None)
+            if state.get("qos_repair_ids"):
+                logging.info("QoS recovery: targets=%s idle_changes=%s",
+                             state["qos_repair_ids"], sorted(idle) if idle is not None else "event plan")
             receipts = submitter._submit_result(
                 state['planning_result'], list(state['services'].values()),
                 fallback=state['fallback_result'],
                 paths_snapshot=state['service_paths_snapshot'],
                 affected_link_list=state.get('affected_link_list', ()),
-                topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt)
+                affected_service_ids=state.get('affected_service_ids', ()),
+                idle_repairs=idle,
+                topology=state['network_topo'], should_stop=should_stop, should_interrupt=should_interrupt,
+                held=held)
             return {'modified_service_ids': list(receipts),
+                    'installation_unconfirmed': submitter.unconfirmed,
+                    'pending_installation': submitter.pending_installation,
                     'submission_stop_code': submitter.submission_stop_code,
                     'submission_receipts': receipts,
                     'submission_request_ids': dict(submitter.request_ids)}

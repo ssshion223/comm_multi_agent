@@ -1,5 +1,6 @@
 """Dispatch resource-control A2A commands."""
 import asyncio
+from config.configuration import metrics
 from a2a_utility import BaseAgentExecutor
 from a2a_utility.process_lifecycle import generation_status, request_restart, switch_id
 from ..body import ResctlAgent
@@ -36,23 +37,39 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                                          return_exceptions=True)
                 await request_restart(value)
                 return {"status": "accept"}
-            if not isinstance(request, dict) or request.get("type") != "PLAN_PATH":
+            if not isinstance(request, dict) or request.get("type") not in ("PLAN_PATH", "HOLD_AFFECTED", "CHECK_INSTALLATION"):
                 raise ValueError("Unsupported command; expected PLAN_PATH")
             payload = request.get("payload")
-            if not isinstance(payload, dict) or not isinstance(payload.get("opsSnapshot"), dict):
+            if not isinstance(payload, dict) or (request["type"] == "PLAN_PATH" and
+                                                 not isinstance(payload.get("opsSnapshot"), dict)):
                 raise ValueError("payload.opsSnapshot must be a complete snapshot object")
             generation = generation_status()["payload"]["generation"]
             if (("generation" in payload and payload["generation"] != generation)
                     or self.resctl_agent.routing_workflow.stopping.is_set()):
                 return {"status": "batch_stopped", "payload": {"assigned_services": [], "code": None},
                         "error": None}
-            if self.active:
-                raise RuntimeError("A routing batch is still running")
+            workflow = self.resctl_agent.routing_workflow
+            if request["type"] == "CHECK_INSTALLATION":
+                return await asyncio.to_thread(workflow.check_installation)
+            if request["type"] == "HOLD_AFFECTED":
+                workflow.hold_affected(payload)
+                return {"status": "accept"}
             batch = payload.get("batch")
             if batch and batch == self.pending_interrupt:
                 self.pending_interrupt = None
                 return {"status": "interrupted", "payload": {"assigned_services": []}}
             data = decode_input(payload["opsSnapshot"])
+            sequence = int(payload.get("sequence", workflow.latest_sequence + 1))
+            if not workflow.register_plan(sequence, data):
+                return {"status": "interrupted", "payload": {"assigned_services": []}}
+            data["plan_sequence"] = sequence
+            data["event_replan"] = payload.get("eventReplan", False)
+            snapshot = payload["opsSnapshot"]
+            if snapshot.get("metrics_run"):
+                metrics.start("resctl", snapshot["metrics_run"])
+            metrics.emit("plan_start", seq=sequence, events=snapshot.get("metrics_events", {}),
+                         mode="qos" if data.get("qos_only") else "event" if data["event_replan"] else "initial",
+                         affected=data["affected_service_ids"], repairs=data["qos_repair_ids"])
             self.batch = batch
             interrupt = self.resctl_agent.routing_workflow.interrupt
             interrupt.clear()
@@ -61,11 +78,19 @@ class ResctlAgentExecutor(BaseAgentExecutor):
             task.add_done_callback(self.active.discard)
             result = await asyncio.shield(task)
             code = result.get("submission_stop_code")
+            metrics.emit("plan_end", seq=sequence, code=code, confirmed=result["modified_service_ids"],
+                         replaced=sequence < workflow.ready_sequence,
+                         unconfirmed=result.get("installation_unconfirmed", False))
+            if result.get("installation_unconfirmed"):
+                return {"status": "installation_unconfirmed", "payload": {
+                    "assigned_services": list(result["modified_service_ids"]),
+                    "service_id": result["pending_installation"]["service_id"],
+                    "affected_service_ids": data.get("affected_service_ids", [])}}
             if code in (2001, 2002):
                 return {"status": "batch_stopped", "payload": {
                     "assigned_services": list(result["modified_service_ids"]), "code": code,
                 }, "error": None}
-            return {"status": "interrupted" if interrupt.is_set() else "success", "payload": {
+            return {"status": "interrupted" if interrupt.is_set() or sequence < workflow.ready_sequence else "success", "payload": {
                 "assigned_services": list(result["modified_service_ids"]),
             }, "error": None}
         except Exception as error:

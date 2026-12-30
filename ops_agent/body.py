@@ -5,6 +5,7 @@ import queue
 from uuid import uuid4
 
 from a2a_utility import create_agent_client
+from config.configuration import qos_poll_seconds
 
 from .perception import PerceptionWorkflow
 from .report import ReportWorkflow
@@ -16,8 +17,11 @@ class OpsAgent:
         self.orchestrator_client = create_agent_client(self.orchestrator_url)
         self.orchestrator_connected = False
         self.orchestrator_needed = False
+        self.pending_changes = {"links": set(), "nodes": set(), "services": set()}
         self.event_available = None
         self.notifier_task = None
+        self.qos_task = None
+        self.qos_needed = False
         self.switch_id = None
         self.report_event_queue = queue.Queue()
         self.report_job_queue = asyncio.Queue()
@@ -36,18 +40,40 @@ class OpsAgent:
                 lambda: loop.call_soon_threadsafe(self._signal_simulation_ended)
             )
         self.perception_workflow.network_sensor.bind_notifier(
-            lambda needed: loop.call_soon_threadsafe(
+            lambda needed, events: loop.call_soon_threadsafe(
                 self._signal_events,
                 needed,
+                events,
             )
         )
         self.notifier_task = asyncio.create_task(
             self._notify_orchestrator()
         )
         self.report_worker.start()
+        if qos_poll_seconds:
+            self.qos_task = asyncio.create_task(self._monitor_qos())
+
+    async def _monitor_qos(self):
+        workflow = self.perception_workflow
+        while not self.switch_id:
+            await asyncio.sleep(qos_poll_seconds)
+            if not workflow._initial_ready or self.switch_id:
+                continue
+            try:
+                due = await asyncio.to_thread(workflow.link_budget_analyzer.sample_actual_qos,
+                                              workflow.network_sensor.client)
+                if due and not self.switch_id:
+                    self.qos_needed = True
+                    self.event_available.set()
+            except Exception:
+                logging.exception("Actual QoS monitoring failed")
 
     async def stop(self):
         self.perception_workflow.link_budget_analyzer._qos_stop.set()
+        await self.perception_workflow.stop_path_retries()
+        if self.qos_task:
+            self.qos_task.cancel()
+            await asyncio.gather(self.qos_task, return_exceptions=True)
         await self.report_worker.stop()
 
         if self.notifier_task is not None:
@@ -66,9 +92,10 @@ class OpsAgent:
             self.event_available.clear()
             needs_orchestrator = self.orchestrator_needed
             self.orchestrator_needed = False
+            qos_needed, self.qos_needed = self.qos_needed, False
 
             try:
-                if needs_orchestrator or self.switch_id:
+                if needs_orchestrator or self.switch_id or qos_needed:
                     if not self.orchestrator_connected:
                         await self.orchestrator_client.connect()
                         self.orchestrator_connected = True
@@ -82,10 +109,22 @@ class OpsAgent:
                         if not response or response.get("status") != "accept":
                             raise RuntimeError("Simulation end notification was not acknowledged")
                         continue
-                    await self.orchestrator_client.call({
-                        "type": "EVENT_AVAILABLE",
-                        "payload": {},
-                    })
+                    if not needs_orchestrator:
+                        if not self.perception_workflow.network_sensor.event_queue.empty():
+                            await self.perception_workflow.perception_sync_net_state(background=True)
+                        await self.orchestrator_client.call({"type": "QOS_AVAILABLE", "payload": {}})
+                        continue
+                    changes = {k: sorted(v) for k, v in self.pending_changes.items()}
+                    self.pending_changes = {k: set() for k in changes}
+                    try:
+                        await self.orchestrator_client.call({
+                            "type": "EVENT_AVAILABLE",
+                            "payload": changes,
+                        })
+                    except Exception:
+                        for key, ids in changes.items():
+                            self.pending_changes[key].update(ids)
+                        raise
                 else:
                     await self.perception_workflow.perception_sync_net_state(background=True)
             except Exception:
@@ -101,7 +140,12 @@ class OpsAgent:
         logging.info("Events returned 2001 three times; switching scenario: %s", self.switch_id)
         self.event_available.set()
 
-    def _signal_events(self, needs_orchestrator: bool):
+    def _signal_events(self, needs_orchestrator: bool, events=()):
+        for event in events:
+            payload = event["payload"]
+            for key, field in (("links", "linkId"), ("nodes", "nodeId"), ("services", "serviceId")):
+                if payload.get(field) and not payload.get("pathChanged"):
+                    self.pending_changes[key].add(payload[field])
         self.orchestrator_needed = (
             self.orchestrator_needed or needs_orchestrator
         )

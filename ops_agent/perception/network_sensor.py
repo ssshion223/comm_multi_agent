@@ -1,6 +1,7 @@
 import json
 import time
 import queue
+from config.configuration import metrics
 from http_utility import SimClient
 from pathlib import Path
 from threading import Thread
@@ -20,6 +21,8 @@ class NetworkSensor:
         self._notifier = notifier
 
     def initial_acquire(self) -> bool:
+        if not metrics.run_id:
+            metrics.start("ops")
         topo_path = "/topology"
         links_path = "/links"
         services_path = "/services"
@@ -77,6 +80,7 @@ class NetworkSensor:
                     reply = error.response.json()
                 consecutive_stops = consecutive_stops + 1 if reply["code"] == 2001 else 0
                 if consecutive_stops >= 3 and self.on_simulation_ended is not None:
+                    metrics.emit("end", code=2001)
                     self.on_simulation_ended()
                     return
                 if reply["code"] != 0:
@@ -85,6 +89,13 @@ class NetworkSensor:
                 response = reply["data"]
                 events = response["events"]
                 if events:
+                    for event in events:
+                        data = event["payload"]
+                        metrics.emit("event", event=event.get("eventId"), source_us=event.get("tsUs"),
+                                     instance=data.get("instanceId"), scenario=data.get("scenarioId"),
+                                     type=event["type"], node=data.get("nodeId"), link=data.get("linkId"),
+                                     sid=data.get("serviceId"), changed=data.get("pathChanged"),
+                                     action=data.get("event") or data.get("state") or data.get("status"))
                     self.event_queue.put(events)
                     needs_orchestrator = any(
                         not (
@@ -93,7 +104,7 @@ class NetworkSensor:
                         )
                         for event in events
                     )
-                    self._notifier(needs_orchestrator)
+                    self._notifier(needs_orchestrator, events)
                 self._cursor = int(response["nextSinceTsUs"])
             except Exception:
                 consecutive_stops = 0

@@ -80,6 +80,10 @@ class OpsSnapshot:
     clusters_graph: ClusterGraph
     services: dict[str, Service]
     affected_link_list: list[str] = field(default_factory=list)
+    affected_service_ids: list[str] = field(default_factory=list)
+    qos_repair_ids: list[str] = field(default_factory=list)
+    metrics_run: str = ""
+    metrics_events: dict[str, list[str]] = field(default_factory=dict)
 
 @dataclass(frozen=True)
 class OpsGraphState(TypedDict, total=False):

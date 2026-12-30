@@ -6,7 +6,7 @@ from math import prod
 from time import perf_counter
 
 from ..data_class import (FallbackPlanningResult,
-                         ResourceConflict, RoutingState)
+                         ResourceConflict, RoutingState, stable_paths)
 from .fallback_finder import FallbackFinder
 
 
@@ -63,6 +63,8 @@ class FallbackPlanner:
                     loads[rid] = loads.get(rid, 0) + services[sid].requirement.bandwidth_bps
             return loads
 
+        preferred = stable_paths(state)
+
         def objective(chosen):
             loads = loads_of(chosen)
             overload = {rid: max(0, protected_load.get(rid, 0) + loads.get(rid, 0) - residual[rid])
@@ -71,7 +73,9 @@ class FallbackPlanner:
                                      for rid, value in overload.items() if value > 0))
             return (sum(services[sid].priority for sid in affected), len(affected),
                     sum(value for rid, value in overload.items() if rid in protected_users),
-                    sum(overload.values()), sum(p.resource_cost for p in chosen.values()),
+                    sum(overload.values()),
+                    -sum(preferred.get(sid) == p.link_ids for sid, p in chosen.items()) if preferred else 0,
+                    sum(p.resource_cost for p in chosen.values()),
                     tuple((sid, p.link_ids) for sid, p in sorted(chosen.items())))
 
         timings = {'static_search': 0., 'candidate_ranking': 0., 'joint_selection': 0.}

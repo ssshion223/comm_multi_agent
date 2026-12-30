@@ -154,8 +154,33 @@ class RoutingState(RoutingInput, total=False):
     fallback_options: dict[str, int]
 
     service_paths_snapshot: dict[str, list[str]]
+    event_replan: bool
+    plan_sequence: int
     affected_link_list: list[str]
+    affected_service_ids: list[str]
+    qos_repair_ids: list[str]
+    qos_only: bool
     modified_service_ids: list[str]
     submission_stop_code: int | None
+    installation_unconfirmed: bool
+    pending_installation: dict | None
     submission_receipts: dict[str, dict]
     submission_request_ids: dict[str, str]
+
+
+def stable_paths(state: RoutingState) -> dict[str, tuple[str, ...]]:
+    """Prefer unchanged paths only when they remain eligible in the current search."""
+    if not state.get("event_replan"):
+        return {}
+    affected = set(state.get("affected_link_list", ()))
+    affected_services = set(state.get("affected_service_ids", ()))
+    repairs = set(state.get("qos_repair_ids", ()))
+    snapshot = state.get("service_paths_snapshot", {})
+    result = {}
+    for sid, service in state["services"].items():
+        links = snapshot.get(sid, service.paths)
+        if (sid not in affected_services and sid not in repairs and service.status
+                and (service.qos_meet is not False or state.get("qos_only"))
+                and links and affected.isdisjoint(links)):
+            result[sid] = tuple(links)
+    return result

@@ -1,6 +1,9 @@
 import asyncio
+from dataclasses import replace
 from .network_sensor import NetworkSensor
 import logging
+import time
+from config.configuration import metrics
 from .topology_manager import TopologyManager
 from .link_budget_analyzer import LinkBudgetAnalyzer
 from .state import PerceptionGraphState
@@ -14,8 +17,12 @@ class PerceptionWorkflow:
         self.report_event_queue = report_event_queue
         self._initial_ready = False
         self._sync_lock = asyncio.Lock()
+        self._path_retry_task = None
+        self._retry_wake = asyncio.Event()
         # A background sync can drain a link event before the planning sync.
         self._pending_links: set[str] = set()
+        self._pending_services: set[str] = set()
+        self._event_services = {}
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -43,10 +50,25 @@ class PerceptionWorkflow:
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()
-            self._pending_links.update(
+            changed_links = {
                 event["payload"]["linkId"] for event in events
                 if event["type"] == "link_state_changed"
-            )
+            }
+            offline = {e["payload"]["nodeId"] for e in events
+                       if e["type"] == "node_state_changed" and e["payload"]["state"] != "online"}
+            if offline:
+                changed_links.update(lid for lid, link in self.topology_manager.topology.links.items()
+                                     if link.src_node_id in offline or link.dst_node_id in offline)
+            self._pending_links.update(changed_links)
+            # Capture membership before service_event_update replaces the old paths.
+            before = {}
+            if changed_links or offline:
+                before = self.link_budget_analyzer.services_snapshot()
+                for sid, service in before.items():
+                    if service.category == "test" and service.status and (
+                            service.src_node_id in offline or service.dst_node_id in offline
+                            or not changed_links.isdisjoint(service.paths)):
+                        self._pending_services.add(sid)
             report_events = [
                 event
                 for event in events
@@ -57,10 +79,27 @@ class PerceptionWorkflow:
             ]
             if report_events:
                 self.report_event_queue.put(report_events)
+            if metrics.run_id:
+                for event in report_events:
+                    if not event.get("eventId"):
+                        continue
+                    data = event["payload"]
+                    links = {data["linkId"]} if data.get("linkId") else set()
+                    node = data.get("nodeId")
+                    if node in offline:
+                        links.update(lid for lid, link in self.topology_manager.topology.links.items()
+                                     if node in (link.src_node_id, link.dst_node_id))
+                    ids = [sid for sid, svc in before.items() if svc.status and svc.category == "test"
+                           and (not links.isdisjoint(svc.paths) or
+                                (node in offline and node in (svc.src_node_id, svc.dst_node_id)))]
+                    if data.get("serviceId", "").startswith("TSV"):
+                        ids.append(data["serviceId"])
+                    self._event_services[event["eventId"]] = sorted(set(ids))
             self.topology_manager.topo_event_update(events)
             updated_service_ids = self.link_budget_analyzer.service_event_update(
                 events,
                 self.network_sensor.client,
+                self.topology_manager.topology,
             )
             if updated_service_ids:
                 self.topology_manager.bind_uav_masters(
@@ -70,6 +109,48 @@ class PerceptionWorkflow:
             return {"sync_net_state": True, "error": None}
         except Exception:
             raise RuntimeError("sync net state failed")
+
+    async def stop_path_retries(self):
+        if self._path_retry_task:
+            self._path_retry_task.cancel()
+            await asyncio.gather(self._path_retry_task, return_exceptions=True)
+
+    async def _retry_background_paths(self):
+        analyzer = self.link_budget_analyzer
+        client = self.network_sensor.client
+        while not analyzer._qos_stop.is_set():
+            async with self._sync_lock:
+                if not analyzer.path_retries:
+                    return
+                sid, ticket = min(analyzer.path_retries.items(), key=lambda item: item[1][0])
+                self._retry_wake.clear()
+            delay = ticket[0] - time.monotonic()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._retry_wake.wait(), delay)
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+            # Network I/O must not block event perception or snapshot creation.
+            try:
+                reply = await asyncio.to_thread(metrics.get, "background_retry", client,
+                                                path=f"/services/{sid}", timeout=2)
+            except Exception as error:
+                async with self._sync_lock:
+                    if analyzer.path_retries.get(sid) is ticket:
+                        analyzer.defer_background_path(sid, error)
+                continue
+            async with self._sync_lock:
+                # A newer event, stop or scenario reset invalidates this response.
+                if analyzer.path_retries.get(sid) is not ticket:
+                    continue
+                try:
+                    analyzer.apply_background_path(sid, reply, self.topology_manager.topology, client)
+                    self.topology_manager.bind_uav_masters(analyzer.services_snapshot(), service_ids=[sid])
+                    self._link_resource_assessment({})
+                    logging.info("Background path and bandwidth refreshed for %s", sid)
+                except Exception as error:
+                    analyzer.defer_background_path(sid, error)
 
     def _link_resource_assessment(self, state: PerceptionGraphState):
         try:
@@ -88,6 +169,9 @@ class PerceptionWorkflow:
                 clusters_graph=self.topology_manager.cluster_graph,
                 services=self._test_services,
                 affected_link_list=sorted(self._pending_links),
+                affected_service_ids=sorted(self._pending_services),
+                metrics_run=metrics.run_id,
+                metrics_events=dict(self._event_services),
             )
             return {
                 "snapshot": snapshot,
@@ -132,12 +216,24 @@ class PerceptionWorkflow:
     async def _run_perception(self, *, initialize, background=False):
         try:
             async with self._sync_lock:
-                result = await self.graph.ainvoke({
-                    "initial_acquired": self._initial_ready if initialize else True,
-                    "error": None
-                })
+                try:
+                    result = await self.graph.ainvoke({
+                        "initial_acquired": self._initial_ready if initialize else True,
+                        "error": None
+                    })
+                finally:
+                    self._retry_wake.set()
+                    if self.link_budget_analyzer.path_retries and (
+                            self._path_retry_task is None or self._path_retry_task.done()):
+                        self._path_retry_task = asyncio.create_task(self._retry_background_paths())
                 if not background and result.get("snapshot") and not result.get("error"):
+                    if not initialize:
+                        targets = self.link_budget_analyzer.qos_targets(
+                            consume=True, snapshot=result["snapshot"].services)
+                        result["snapshot"] = replace(result["snapshot"], qos_repair_ids=targets)
                     self._pending_links.clear()
+                    self._pending_services.clear()
+                    self._event_services.clear()
                 return result
         except Exception as error:
             action = "initial perception" if initialize else "sync net state"

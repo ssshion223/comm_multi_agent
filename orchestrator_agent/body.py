@@ -18,6 +18,7 @@ class OrchestratorAgent:
         self.event_lock = asyncio.Lock()
         self.replan = self.orchestrate_workflow.resctl_dispatcher.replan
         self.switch_task = None
+        self.qos_only = False
         self.switch_id = None
         self.orchestrate_workflow.is_switching = lambda: self.switch_id is not None
 
@@ -45,9 +46,17 @@ class OrchestratorAgent:
                 print(f"initialization failed: {error}")
                 await asyncio.sleep(1)
 
-    async def event_handle(self):
+    async def event_handle(self, changes=None):
         # Acknowledge without waiting for the running graph or its submission lock.
-        self.replan.set()
+        self.qos_only = False
+        await self.orchestrate_workflow.resctl_dispatcher.notify(changes or {})
+
+    def qos_available(self):
+        # Busy batches are never superseded by maintenance. OPS retains the
+        # violations for the next event snapshot or idle sweep.
+        if self.switch_id is None and not self.event_lock.locked() and not self.replan.is_set():
+            self.qos_only = True
+            self.replan.set()
 
     async def run_plans(self):
         async with self.event_lock:
@@ -58,11 +67,13 @@ class OrchestratorAgent:
                 if self.switch_id is not None:
                     return
                 self.replan.clear()
+                qos_only, self.qos_only = self.qos_only, False
                 try:
-                    await self.orchestrate_workflow.event_update()
+                    await self.orchestrate_workflow.event_update(qos_only=qos_only)
                 except Exception:
                     logging.exception("Event planning failed, retrying with a fresh snapshot")
-                    self.replan.set()
+                    if not qos_only:
+                        self.replan.set()
                     await asyncio.sleep(1)
 
     def simulation_ended(self, request):

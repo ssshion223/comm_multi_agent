@@ -9,8 +9,11 @@ class OrchestratorAgentExecutor(BaseAgentExecutor):
         message_type = request["type"]
         if message_type == "SIMULATION_ENDED":
             return self.orchestrator_agent.simulation_ended(request)
+        if message_type == "QOS_AVAILABLE":
+            self.orchestrator_agent.qos_available()
+            return {"status": "accept"}
         if message_type == "EVENT_AVAILABLE":
-            await self.orchestrator_agent.event_handle()
+            await self.orchestrator_agent.event_handle(request.get("payload", {}))
             return {
                 "status": "accept"
             }

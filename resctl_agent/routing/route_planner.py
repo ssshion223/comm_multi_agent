@@ -1,11 +1,12 @@
-"""Maximize admitted priority sum, then minimize cost and maximize QoS headroom.
+"""Prefer stable routes within a bounded loss of admitted priority.
 
 Link bandwidth is the residual capacity available before this planning batch.
 """
 from itertools import combinations
 from math import fsum, prod
+from config.configuration import route_priority_slack
 
-from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult
+from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult, stable_paths
 
 
 class RoutePlanner:
@@ -17,12 +18,12 @@ class RoutePlanner:
     def plan(self, state: RoutingState) -> dict:
         """LangGraph node: no candidate generation or fallback calls."""
         candidates = state['candidates']
-        result = self._plan(candidates)
+        result = self._plan(candidates, stable_paths(state))
         return {'planning_result': result, 'all_routes': dict(result.accepted),
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
 
-    def _plan(self, candidates: list[CandidateResult]) -> PlanningResult:
-        best, info = self._select_routes(candidates)
+    def _plan(self, candidates: list[CandidateResult], preferred=None) -> PlanningResult:
+        best, info = self._select_routes(candidates, preferred)
         result = PlanningResult(accepted=best, solver_info=info)
         for c in candidates:
             sid = c.service.service_id
@@ -33,7 +34,8 @@ class RoutePlanner:
                     result.link_load_bps[lid] = result.link_load_bps.get(lid, 0) + c.service.requirement.bandwidth_bps
         return result
 
-    def _select_routes(self, candidates):
+    def _select_routes(self, candidates, preferred=None):
+        preferred = preferred or {}
         active = {c.service.service_id: c for c in candidates if c.paths}
         capacity = self.capacity
         users = {}
@@ -43,11 +45,34 @@ class RoutePlanner:
         pressure = {lid: sum(active[s].service.requirement.bandwidth_bps for s in ids) / capacity[lid]
                     if capacity[lid] else float('inf') for lid, ids in users.items()}
         contested = {lid for lid, p in pressure.items() if p > 1}
+        slack = route_priority_slack if preferred else 0
 
         def objective(chosen):
             return (sum(active[s].service.priority for s in chosen),
+                    sum(preferred.get(s) == p.link_ids for s, p in chosen.items()) if preferred else 0,
                     -fsum(p.resource_cost for p in chosen.values()),
                     fsum(p.score for p in chosen.values()))
+
+        # Keep the strict search intact. Rank complete feasible alternatives against
+        # its peak priority, never against a previously discounted solution.
+        alternatives = {}
+
+        def consider(chosen):
+            key = objective(chosen)
+            if slack and (key[0] not in alternatives or key > alternatives[key[0]][0]):
+                alternatives[key[0]] = (key, dict(chosen))
+            return key
+
+        def finish(best, info):
+            peak = info['priority_sum']
+            if alternatives:
+                key, best = max((entry for priority, entry in alternatives.items()
+                                 if priority >= peak - slack),
+                                key=lambda entry: (entry[0][1], entry[0][0], *entry[0][2:]))
+                info.update(priority_sum=key[0], priority_peak_found=peak,
+                            priority_tradeoff=peak - key[0],
+                            priority_optimal=key[0] == info['priority_upper_bound'])
+            return best, info
 
         def loads_of(chosen):
             loads = {}
@@ -64,6 +89,10 @@ class RoutePlanner:
                     sum(pressure[lid] for lid in p.resource_ids if lid in contested),
                     p.resource_cost, -p.score, p.link_ids)),
             )
+            # Keep both original greedy starts for contested networks.
+            if preferred:
+                stable_first = sorted(path_orders[sid][0], key=lambda p: p.link_ids != preferred.get(sid))
+                path_orders[sid] = (stable_first, *path_orders[sid])
 
         def add(chosen, sid, mode=0):
             loads = loads_of(chosen)
@@ -108,7 +137,7 @@ class RoutePlanner:
                 chosen = {}
                 for sid in order:
                     chosen = add(chosen, sid, mode)
-                if objective(chosen) > objective(best):
+                if consider(chosen) > objective(best):
                     best = chosen
 
         # Compare work estimates derived entirely from this input. Small search spaces
@@ -125,10 +154,10 @@ class RoutePlanner:
 
             def search(i, priority):
                 nonlocal best
-                if priority + suffix[i] < objective(best)[0]:
+                if priority + suffix[i] < objective(best)[0] - slack:
                     return
                 if i == len(order):
-                    if objective(chosen) > objective(best):
+                    if consider(chosen) > objective(best):
                         best = dict(chosen)
                     return
                 sid = order[i]
@@ -144,12 +173,12 @@ class RoutePlanner:
                         loads[lid] -= demand(sid)
                 search(i+1, priority)
             search(0, 0)
-            return best, {'method': 'input_cost_selected_exact_search',
+            return finish(best, {'method': 'input_cost_selected_exact_search',
                           'status': 'optimal_within_candidate_set',
                           'candidate_count': candidate_count, 'estimated_combinations': combinations_count,
                           'estimated_local_work': local_work, 'priority_sum': objective(best)[0],
                           'priority_upper_bound': objective(best)[0], 'priority_optimal': True,
-                          'secondary_objectives_optimal': True}
+                          'secondary_objectives_optimal': True})
 
         # Strict objective improvement guarantees termination on the finite candidate set.
         moves = 0
@@ -165,7 +194,7 @@ class RoutePlanner:
                         for sid in order:
                             if sid in pending:
                                   trial = add(trial, sid, mode)
-                        if objective(trial) > objective(improved):
+                        if consider(trial) > objective(improved):
                             improved = trial
                 # Explicit two-for-one exchanges avoid greedy density/priority traps.
                 rejected = [s for s in pending if s != removed]
@@ -182,7 +211,7 @@ class RoutePlanner:
                             continue
                         if removed is not None:
                             trial = add(trial, removed)
-                        if objective(trial) > objective(improved):
+                        if consider(trial) > objective(improved):
                             improved = trial
             if objective(improved) <= objective(best):
                 break
@@ -199,7 +228,7 @@ class RoutePlanner:
             if sum(demand(s) for s in ids) > capacity[lid]:
                 upper = min(upper, sum(c.service.priority for c in active.values())
                             - min(active[s].service.priority for s in ids))
-        return best, {
+        return finish(best, {
             'method': 'capacity_aware_multistart_with_local_exchanges',
             'status': 'heuristic_feasible',
             'candidate_count': sum(len(c.paths) for c in candidates),
@@ -208,4 +237,4 @@ class RoutePlanner:
             'priority_sum': objective(best)[0], 'priority_upper_bound': upper,
             'priority_optimal': objective(best)[0] == upper,
             'secondary_objectives_optimal': False,
-        }
+        })

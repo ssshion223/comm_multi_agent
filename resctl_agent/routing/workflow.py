@@ -1,6 +1,7 @@
 """LangGraph orchestration for protected and fallback routing."""
 from ..data_class import RoutingState
-from threading import Event
+from threading import Event, Lock
+from config.configuration import metrics
 from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
@@ -15,7 +16,49 @@ class RoutingWorkflow:
         self.client = client
         self.stopping = Event()
         self.interrupt = Event()
+        self._control = Lock()
+        self._writer = Lock()
+        self.latest_sequence = self.ready_sequence = 0
+        self._holds = {}
+        self._latest = None
+        self._stop_code = None
+        self._stopped_through = -1
+        self._pending_installation = None
         self.graph = self._build_graph()
+
+    def hold_affected(self, payload):
+        seq = int(payload["sequence"])
+        with self._control:
+            if seq < self.ready_sequence:
+                return
+            held = self._holds.setdefault(seq, {k: set() for k in ("links", "nodes", "services")})
+            for key in held:
+                held[key].update(payload.get(key, ()))
+
+    def register_plan(self, sequence, data):
+        with self._control:
+            if sequence <= self.latest_sequence:
+                return False
+            self.latest_sequence = sequence
+            self._latest = data
+            return True
+
+    def _held(self, sequence, sid, path):
+        with self._control:
+            for held in self._holds.values():
+                if (sid in held["services"] or not held["links"].isdisjoint(path.link_ids)
+                        or not held["nodes"].isdisjoint(path.node_ids)):
+                    return True
+            if sequence >= self.latest_sequence:
+                return False
+            data = self._latest
+        service = data["services"].get(sid)
+        topology = data["network_topo"]
+        return (not service or not service.status
+                or any(n not in topology.nodes or not topology.nodes[n].online for n in path.node_ids)
+                or any(l not in topology.links or not topology.links[l].up for l in path.link_ids)
+                or any(data["link_res"].get(r, 0) < service.requirement.bandwidth_bps
+                       for r in path.resource_ids))
 
     def _path_finder(self, state: RoutingGraphState) -> dict:
         return PathFinder(
@@ -28,8 +71,49 @@ class RoutingWorkflow:
     def _fallback_planner(self, state: RoutingGraphState) -> dict:
         return FallbackPlanner().plan(state)
 
+    def check_installation(self):
+        with self._writer:
+            pending = self._pending_installation
+            if pending is None:
+                return {"status": "resolved", "payload": {}}
+            code = RouteSubmitter.recheck(pending, self.client)
+            metrics.emit("recheck", sid=pending["service_id"], code=code, request=pending.get("request"))
+            if code is None:
+                return {"status": "installation_unconfirmed", "payload": {"service_id": pending["service_id"]}}
+            self._pending_installation = None
+            if code in (2001, 2002):
+                return {"status": "batch_stopped", "payload": {"code": code}}
+            return {"status": "resolved", "payload": {"code": code, "service_id": pending["service_id"]}}
+
     def _route_submitter(self, state: RoutingGraphState) -> dict:
-        return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set)
+        seq = state.get("plan_sequence", 0)
+        metrics.emit("plan_ready", seq=seq)
+        with self._control:
+            if seq >= self.ready_sequence:
+                self.ready_sequence = seq
+                self._holds = {k: v for k, v in self._holds.items() if k >= seq}
+
+        def replaced():
+            return self.interrupt.is_set() or seq < self.ready_sequence
+
+        # An in-flight POST must finish confirmation before the next writer starts.
+        with self._writer:
+            if self._pending_installation is not None:
+                return dict(modified_service_ids=[], submission_stop_code=None,
+                            installation_unconfirmed=True, pending_installation=self._pending_installation,
+                            submission_receipts={}, submission_request_ids={})
+            if replaced() or self.stopping.is_set() or seq <= self._stopped_through:
+                return dict(modified_service_ids=[], submission_stop_code=(
+                                self._stop_code if seq <= self._stopped_through else None),
+                            submission_receipts={}, submission_request_ids={})
+            metrics.emit("handover", seq=seq)
+            result = RouteSubmitter.run(state, self.client, self.stopping.is_set, replaced,
+                                        lambda sid, path: self._held(seq, sid, path))
+            if result["submission_stop_code"] in (2001, 2002) or result.get("installation_unconfirmed"):
+                self._pending_installation = result.get("pending_installation")
+                self._stop_code = result["submission_stop_code"]
+                self._stopped_through = self.latest_sequence
+            return result
 
     def _route_after_planning(self, state: RoutingGraphState) -> str:
         if state["planning_result"].rejected:
@@ -62,7 +146,12 @@ class RoutingWorkflow:
             clusters_graph=data["clusters_graph"],
             link_res=data["link_res"],
             services=data["services"],
+            event_replan=data.get("event_replan", False),
+            plan_sequence=data.get("plan_sequence", 0),
             affected_link_list=data.get("affected_link_list", []),
+            affected_service_ids=data.get("affected_service_ids", []),
+            qos_repair_ids=data.get("qos_repair_ids", []),
+            qos_only=data.get("qos_only", False),
             service_paths_snapshot={sid: list(service.paths)
                                     for sid, service in data["services"].items()},
         )
