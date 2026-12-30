@@ -1,14 +1,12 @@
 """Offline regression tests. No simulator credentials or scenario files needed."""
 import asyncio
-from concurrent.futures import Future
 from threading import Event, RLock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from requests.exceptions import Timeout
-from config.rollout import (INITIAL_WINDOW, MAX_WINDOW, STARTUP, STEADY, STARTUP_INITIAL_WINDOW,
-                            STARTUP_MIN_WINDOW, STARTUP_MAX_WINDOW, STARTUP_PROBES)
+from config.rollout import INITIAL_WINDOW, MAX_WINDOW, STARTUP, STEADY
 from ops_agent.perception.link_budget_analyzer import LinkBudgetAnalyzer
 from ops_agent.perception.feedback import ReceiverFeedback, severity
 from ops_agent.perception.workflow import PerceptionWorkflow
@@ -17,7 +15,6 @@ from orchestrator_agent.body import OrchestratorAgent
 from resctl_agent.data_class import (Service, Node, Link, QoS, NetworkTopology, CandidatePath,
                                       PlanningResult, FallbackPlanningResult)
 from resctl_agent.routing import route_submitter as submit
-from resctl_agent.routing import rollout as admission, workflow
 from resctl_agent.routing.rollout import Moves, Rollout
 from resctl_agent.routing.workflow import Invalidation
 
@@ -99,8 +96,7 @@ class Scheduling(unittest.TestCase):
         self.assertTrue(result['follow_up'])
         self.assertFalse(result['modified_service_ids'])
         self.assertEqual({s for _, s in self.api.actions}, {'donor'})
-        self.assertEqual(self.rollout.window, STARTUP_MIN_WINDOW)
-        self.assertLess(self.rollout.window, STARTUP_INITIAL_WINDOW)
+        self.assertLess(self.rollout.window, INITIAL_WINDOW)
 
     def test_cycle_defers_but_opposite_directions_are_independent(self):
         state = fixture(one=('A', 'B'), two=('B', 'A'))
@@ -114,7 +110,6 @@ class Scheduling(unittest.TestCase):
 
     def test_interrupt_preserves_resources_and_reserved_slot(self):
         state = fixture(one=('A', 'B'), two=('C', 'D'))
-        state['startup_remaining'] = 0.
         inv = Invalidation()
         post = self.api.post_json
 
@@ -130,7 +125,6 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(self.api.actions, [('post', 'one')])
         self.assertFalse(result['modified_service_ids'])
         state = self.rollout.freeze(fixture(one=('A', 'B'), two=('C', 'D'), new=('', 'E')))
-        state['startup_remaining'] = 0.
         self.assertNotIn('one', state['services'])
         self.assertEqual([state['link_res'][k] for k in ('pos-A', 'pos-B', 'neg-A')], [4, 4, 10])
         del state['planning_result'].accepted['one']
@@ -162,143 +156,6 @@ class Scheduling(unittest.TestCase):
         for stamp in (40, 45, 50):
             r.congested(stamp, 'busy')
         self.assertEqual(r.window, 2)
-
-    def test_startup_adapts_across_replans_then_returns_to_steady(self):
-        r = self.rollout
-        r.set_phase(True)
-        self.assertEqual(r.window, 10)
-        for i in range(150):
-            r.completed(SimpleNamespace(started=i, slow=False, work=20), i + 1.)
-        self.assertEqual(r.window, STARTUP_MAX_WINDOW)
-        for now in (155, 160, 165):
-            r.congested(now, 'busy')
-            r.set_phase(True)
-        self.assertEqual(r.window, STARTUP_MIN_WINDOW)
-        self.run_plan(dict(fixture(), startup_remaining=0.))
-        self.assertEqual(r.window, INITIAL_WINDOW)
-        self.assertEqual(r.fast, 0)
-
-    def test_startup_reserves_emergency_slot(self):
-        r = self.rollout
-        r.set_phase(True)
-        state = fixture(ordinary=('A', 'B'), urgent=('C', 'D'))
-        state['network_topo'].links['C'].up = False
-        m = self.moves(state)
-        r.active.update({str(i): object() for i in range(STARTUP_INITIAL_WINDOW - 1)})
-        self.assertIsNone(m.choose({'ordinary'}, 0., {}))
-        self.assertEqual(m.choose({'ordinary', 'urgent'}, 0., {}), 'urgent')
-
-    def test_planning_time_can_exhaust_startup(self):
-        wf = SimpleNamespace(client=self.api, stopping=Event(), interrupt=Invalidation(),
-                             rollout=self.rollout)
-        self.rollout.set_phase(True)
-        state = dict(fixture(), planning_started=self.clock.t - 3., startup_remaining=2.)
-        with patch.object(workflow, 'time', self.clock):
-            workflow.RoutingWorkflow._route_submitter(wf, state)
-        self.assertFalse(self.rollout.startup)
-        self.assertEqual(self.rollout.window, INITIAL_WINDOW)
-
-    def test_window_only_throughput_with_fixed_six_second_install(self):
-        # Synthetic control: no release dependencies, no HTTP latency, no
-        # simulator queueing. Both windows use the same 20 s review budget.
-        def confirmed(initial, floor, ceiling):
-            state = fixture(**{f's{i:02d}': ('A', 'B') for i in range(23)})
-            state['link_res'].update({'pos-A': 160, 'pos-B': 160})
-            api, sent = Gateway(), {}
-            post, get = api.post_json, api.get_json
-
-            def send(path, body):
-                sent[path] = self.clock.monotonic()
-                return post(path, body)
-
-            def read(path):
-                return get(path) if self.clock.monotonic() >= sent[path] + 6. else dict(code=2003)
-
-            api.post_json, api.get_json = send, read
-            with patch.multiple(admission, STARTUP_INITIAL_WINDOW=initial, STARTUP_MIN_WINDOW=floor,
-                                STARTUP_MAX_WINDOW=ceiling), patch.dict(submit._ACCEPTED_PATHS, clear=True):
-                result = submit.RouteSubmitter.run(state, api, rollout=Rollout())
-            return len(result['modified_service_ids'])
-
-        self.assertEqual(confirmed(4, 2, 6), 10)
-        self.assertEqual(confirmed(STARTUP_INITIAL_WINDOW, STARTUP_MIN_WINDOW, STARTUP_MAX_WINDOW), 23)
-
-    def test_slow_get_does_not_block_refill(self):
-        state = fixture(**{f's{i:02d}': ('A', 'B') for i in range(14)})
-        state['link_res'].update({'pos-A': 100, 'pos-B': 100})
-        slow = Future()
-        post = self.api.post_json
-        order = []
-        peak = 0
-
-        def submit_one(path, body):
-            result = post(path, body)
-            if len(self.api.paths) == STARTUP_INITIAL_WINDOW:
-                # This POST is only possible if another GET was processed first.
-                self.assertNotIn('s00', submit._ACCEPTED_PATHS)
-                self.assertIn('s01', submit._ACCEPTED_PATHS)
-                slow.set_result(dict(code=0, data=self.api.paths['s00']))
-            return result
-
-        def probe(path):
-            nonlocal peak
-            sid = path.split('/')[2]
-            order.append(sid)
-            peak = max(peak, 1 + sum(t.probe is not None for t in self.rollout.active.values()))
-            if sid == 's00':
-                return slow
-            f = Future()
-            f.set_result(self.api.get_json(path))
-            return f
-
-        self.api.post_json, self.api.probe_path_async = submit_one, probe
-        result = self.run_plan(state)
-        self.assertEqual(len(result['modified_service_ids']), 14)
-        self.assertEqual(len(set(order)), len(order))
-        self.assertEqual(peak, STARTUP_PROBES)
-        self.assertEqual(self.api.actions[STARTUP_INITIAL_WINDOW - 1][0], 'get')
-
-    def test_async_probe_survives_emergency_and_phase_change(self):
-        inv = Invalidation()
-        slow = Future()
-
-        def probe(path):
-            inv.set()
-            return slow
-
-        self.api.probe_path_async = probe
-        result = self.run_plan(fixture(one=('A', 'B')), should_interrupt=inv.is_set)
-        self.assertTrue(result['follow_up'])
-        self.assertIs(self.rollout.active['one'].probe, slow)
-        self.assertNotIn('one', submit._ACCEPTED_PATHS)
-        state = self.rollout.freeze(fixture(one=('A', 'B')))
-        state['planning_result'].accepted.clear()
-        state['startup_remaining'] = 0.
-        slow.set_result(dict(code=0, data=self.api.paths['one']))
-        result = self.run_plan(state)
-        self.assertEqual(result['modified_service_ids'], ['one'])
-        self.assertEqual(self.rollout.window, INITIAL_WINDOW)
-        self.assertEqual(self.api.actions, [('post', 'one')])
-        self.assertFalse(self.rollout.active)
-
-    def test_async_timeout_preserves_release_dependency(self):
-        calls = []
-
-        def probe(path):
-            f = Future()
-            calls.append(path.split('/')[2])
-            if len(calls) == 1:
-                f.set_exception(Timeout())
-            else:
-                f.set_result(self.api.get_json(path))
-            return f
-
-        self.api.probe_path_async = probe
-        result = self.run_plan(fixture(consumer=('', 'A'), donor=('A', 'B')))
-        self.assertEqual(calls, ['donor', 'donor', 'consumer'])
-        self.assertEqual(self.api.actions, [('post', 'donor'), ('get', 'donor'),
-                                           ('post', 'consumer'), ('get', 'consumer')])
-        self.assertEqual(result['modified_service_ids'], ['donor', 'consumer'])
 
     def test_efficiency_age_and_outage_priority(self):
         state = fixture(long=('A', 'B'), short=('C', 'D'))

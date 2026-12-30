@@ -1,7 +1,6 @@
 """LangGraph orchestration for protected and fallback routing."""
 from ..data_class import RoutingState
 from threading import Event
-import time
 from .fallback_planner import FallbackPlanner
 from .repair import scope
 from .rollout import Rollout
@@ -59,11 +58,6 @@ class RoutingWorkflow:
         return FallbackPlanner().plan(state)
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
-        # The OPS snapshot predates candidate generation and the solver.
-        # Charge that elapsed time before deciding which window to use.
-        if state.get("startup_remaining") and "planning_started" in state:
-            elapsed = max(0., time.monotonic() - state["planning_started"])
-            state = {**state, "startup_remaining": max(0., state["startup_remaining"] - elapsed)}
         return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
                                   blocks=self.interrupt.blocks, emergency=self.interrupt.emergency,
                                   recovery=lambda: "@recovery" in self.interrupt.changed,
@@ -100,10 +94,8 @@ class RoutingWorkflow:
         return builder.compile()
 
     def _initial_state(self, data: RoutingState) -> RoutingGraphState:
-        started = time.monotonic()
         data = scope(self.rollout.freeze(data))
         state = RoutingGraphState(
-            planning_started=started,
             impacts=data.get("impacts") or {},
             startup_remaining=data.get("startup_remaining", 0.),
             initialization=bool(data.get("initialization", False)),

@@ -1,11 +1,9 @@
 """Single-writer admission control shared by consecutive plans in one simulation."""
 from collections import Counter
-from concurrent.futures import Future
 from dataclasses import dataclass
 import logging
 
-from config.rollout import (INITIAL_WINDOW, MIN_WINDOW, MAX_WINDOW,
-                            STARTUP_INITIAL_WINDOW, STARTUP_MIN_WINDOW, STARTUP_MAX_WINDOW)
+from config.rollout import INITIAL_WINDOW, MAX_WINDOW
 from ..data_class import CandidatePath
 
 
@@ -34,29 +32,18 @@ class Ticket:
     polls: int = 0
     slow: bool = False
     switch: dict | None = None
-    probe: Future | None = None
 
 
 class Rollout:
     def __init__(self):
         self.active: dict[str, Ticket] = {}
         self.waiting_since = {}
-        self.startup = False
         self.window = INITIAL_WINDOW
         self.fast = 0
         self.seconds_per_op = None
         self.service_seconds = {}
         self.last_cut = float("-inf")
         self.retry_after = {}
-
-    def set_phase(self, startup):
-        # Do not reset the adaptive window at every replan. Outstanding tickets,
-        # reservations and their reads survive both preemption and the boundary.
-        if self.startup != startup:
-            self.startup = startup
-            self.window = STARTUP_INITIAL_WINDOW if startup else INITIAL_WINDOW
-            self.fast = 0
-            self.last_cut = float("-inf")
 
     def freeze(self, data):
         """Keep accepted but unconfirmed moves out of the next solver.
@@ -81,8 +68,7 @@ class Rollout:
     def congested(self, now, reason):
         self.fast = 0
         if now - self.last_cut >= 2:
-            floor = STARTUP_MIN_WINDOW if self.startup else MIN_WINDOW
-            self.window = max(floor, (self.window + 1) // 2)
+            self.window = max(2, (self.window + 1) // 2)
             self.last_cut = now
             logging.info("WINDOW slots=%d cause=%s", self.window, reason)
 
@@ -100,8 +86,7 @@ class Rollout:
             return
         if elapsed < 8 and now - self.last_cut > 5:
             self.fast += 1
-            ceiling = STARTUP_MAX_WINDOW if self.startup else MAX_WINDOW
-            if self.fast >= self.window and self.window < ceiling:
+            if self.fast >= self.window and self.window < MAX_WINDOW:
                 self.window += 1
                 self.fast = 0
                 logging.info("WINDOW slots=%d cause=fast_confirmations", self.window)
@@ -122,7 +107,6 @@ class Moves:
         self.used, self.final = Counter(), Counter()
         self.broken = set()
         self.decisions = {}
-        self.blocked_by = None
         for sid, svc in self.services.items():
             if not svc.status:
                 continue
@@ -211,13 +195,8 @@ class Moves:
         ready = [sid for sid in pending if not missing[sid] and
                  now >= self.rollout.retry_after.get(sid, 0)]
         if not ready:
-            self.blocked_by = 'capacity' if all(missing.values()) else 'backoff'
             return None
         sid = min(ready, key=rank)
-        # Keep one slot for P0/P1 emergencies or their release dependencies.
+        # A congested window retains one ordinary slot and one emergency slot.
         limit = self.rollout.window - int(urgency[sid] > 1)
-        if len(self.rollout.active) >= limit:
-            self.blocked_by = 'window'
-            return None
-        self.blocked_by = None
-        return sid
+        return sid if len(self.rollout.active) < limit else None

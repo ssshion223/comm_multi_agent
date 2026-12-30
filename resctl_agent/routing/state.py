@@ -8,4 +8,3 @@ class RoutingGraphState(RoutingState):
     Inherit the public routing contract used by the compute modules.
     No invocation state is stored on the workflow instance.
     """
-    planning_started: float

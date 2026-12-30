@@ -68,10 +68,6 @@ class SimClient:
         # Bound the time a stalled read can keep an urgent event waiting.
         return self.get_json(path, timeout=2.)
 
-    def probe_path_async(self, path):
-        # Share the GET rate limiter and thread-local HTTP sessions.
-        return self._executor.submit(self.probe_path, path)
-
     def post_path(self, path, body):
         # On timeout the rollout retains the ticket and probes via GET.
         return self.post_json(path, body, timeout=3.)
