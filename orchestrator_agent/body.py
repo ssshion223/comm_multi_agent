@@ -6,7 +6,6 @@ import os
 from .orchestrate import OrchestrateWorkflow
 from a2a_utility import create_agent_client
 from a2a_utility.process_lifecycle import request_restart, switch_id
-from .data_class import InitializationError
 
 
 class OrchestratorAgent:
@@ -55,14 +54,30 @@ class OrchestratorAgent:
                 await asyncio.sleep(0.5)
 
     async def network_initialize(self):
+        attempt = 0
         while self.switch_id is None:
+            attempt += 1
             try:
-                return (
+                result = (
                     await self.orchestrate_workflow
                     .network_initialize()
                 )
-            except InitializationError as error:
-                print(f"initialization failed: {error}")
+                if attempt > 1:
+                    logging.info(
+                        "Network initialization recovered after %d attempts",
+                        attempt,
+                    )
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if attempt == 1 or attempt % 10 == 0:
+                    logging.warning(
+                        "Network initialization waiting for simulator "
+                        "(attempt %d): %s",
+                        attempt,
+                        error,
+                    )
                 await asyncio.sleep(1)
 
     async def event_handle(self):

@@ -11,6 +11,13 @@ from pathlib import Path
 from threading import Thread
 from requests.exceptions import HTTPError
 # from ..data_class import Event, QoS, Service
+
+
+EVENT_POLL_INTERVAL = 0.2
+EVENT_RETRY_INTERVAL = 0.5
+EVENT_FAILURE_LIMIT = 3
+
+
 class NetworkSensor:
     def __init__(self, client: SimClient | None = None):
         self.client = client or SimClient()
@@ -139,6 +146,7 @@ class NetworkSensor:
 
     def __run_event_loop(self):
         consecutive_stops = 0
+        consecutive_failures = 0
         while not self._stop.is_set():
             try:
                 try:
@@ -151,13 +159,24 @@ class NetworkSensor:
                     if error.response is None:
                         raise
                     reply = error.response.json()
-                consecutive_stops = consecutive_stops + 1 if reply["code"] == 2001 else 0
-                if consecutive_stops >= 3 and self.on_simulation_ended is not None:
-                    self.on_simulation_ended()
-                    return
                 if reply["code"] != 0:
-                    self._stop.wait(0.2)
+                    if reply["code"] == 2001:
+                        consecutive_stops += 1
+                        consecutive_failures += 1
+                        if (
+                                consecutive_stops >= EVENT_FAILURE_LIMIT
+                                and self._signal_simulation_ended(
+                                    "simulation returned 2001"
+                                )
+                        ):
+                            return
+                    else:
+                        consecutive_stops = 0
+                        consecutive_failures = 0
+                    self._stop.wait(EVENT_POLL_INTERVAL)
                     continue
+                consecutive_stops = 0
+                consecutive_failures = 0
                 response = reply["data"]
                 events = response["events"]
                 if events:
@@ -174,9 +193,31 @@ class NetworkSensor:
                     )
                     self._notifier(needs_orchestrator)
                 self._cursor = int(response["nextSinceTsUs"])
-            except Exception:
+            except Exception as error:
                 consecutive_stops = 0
-            self._stop.wait(0.2)
+                consecutive_failures += 1
+                if (
+                        consecutive_failures >= EVENT_FAILURE_LIMIT
+                        and self._signal_simulation_ended(
+                            f"event polling failed: {type(error).__name__}"
+                        )
+                ):
+                    return
+                self._stop.wait(EVENT_RETRY_INTERVAL)
+                continue
+            self._stop.wait(EVENT_POLL_INTERVAL)
+
+    def _signal_simulation_ended(self, reason):
+        callback = self.on_simulation_ended
+        if callback is None:
+            return False
+        logging.warning(
+            "Simulator connection unavailable (%s); requesting generation reset",
+            reason,
+        )
+        callback()
+        return True
+
     def drain_events(self) -> list[dict]:
         events: list[dict] = []
         while True:
