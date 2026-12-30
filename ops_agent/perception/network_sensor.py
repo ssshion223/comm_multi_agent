@@ -81,22 +81,9 @@ class NetworkSensor:
                 probe_ids = (
                     running_tests + running_services + all_tests + service_ids
                 )
-                if getattr(
-                        self.client,
-                        "uses_operation_scheduler",
-                        False,
-                ):
-                    # Resctl starts the single probe when its first routing
-                    # batch begins. Initial Ops reads happen before that probe.
-                    self.client.seed_service_probe(probe_ids)
-                else:
-                    self.client.start_service_probe(probe_ids)
-                    if not self.client.wait_service_cache_ready(
-                            SERVICE_REFRESH_TIMEOUT,
-                    ):
-                        raise RuntimeError(
-                            "service cache probe did not become ready"
-                        )
+                # Resctl starts the single probe when its first routing
+                # batch begins. Initial Ops reads happen before that probe.
+                self.client.seed_service_probe(probe_ids)
 
                 fetched, _errors = self.client.get_service_details_many_partial(
                     service_ids,
@@ -107,15 +94,10 @@ class NetworkSensor:
                     if response.get("code") == 0:
                         service_details[sid] = response
 
-            if getattr(
-                    self.client,
-                    "uses_operation_scheduler",
-                    False,
-            ):
-                # Initial service reads are deliberately outside the runtime
-                # probe window. Start bootstrap confirmation only after all
-                # initial details have been acquired.
-                self.client.finish_service_initialization()
+            # Initial service reads are deliberately outside the runtime
+            # probe window. Start bootstrap confirmation only after all
+            # initial details have been acquired.
+            self.client.finish_service_initialization()
 
             self.missing_service_ids = set(service_ids) - set(service_details)
             if self.missing_service_ids:
@@ -133,6 +115,9 @@ class NetworkSensor:
             ) from error
 
     def start_event_poll(self):
+        attach = getattr(self.client, "attach_event_stream", None)
+        if attach is not None:
+            attach()
         self._stop.clear()
         self._thread = Thread(
             target=self.__run_event_loop,
@@ -143,6 +128,9 @@ class NetworkSensor:
 
     def stop(self):
         self._stop.set()
+        detach = getattr(self.client, "detach_event_stream", None)
+        if detach is not None:
+            detach()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -173,6 +161,9 @@ class NetworkSensor:
                 response = reply["data"]
                 events = response["events"]
                 if events:
+                    note_events = getattr(self.client, "note_events", None)
+                    if note_events is not None:
+                        note_events(events)
                     self.event_queue.put(events)
                     needs_orchestrator = any(
                         not (

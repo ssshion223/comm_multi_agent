@@ -15,8 +15,7 @@ from ..data_class import CandidatePath, PlanningResult, Service, FallbackPlannin
 _ACCEPTED_PATHS: dict[str, tuple[str, ...]] = {}
 _CONFIRM_TIMEOUT = 120.0
 _RETRY_DELAY = 1.0
-_CACHE_READY_TIMEOUT = 10.0
-_CACHE_WAIT_SLICE = 0.05
+_EVENT_WAIT_SLICE = 1.0
 
 
 def reset_runtime_state():
@@ -28,7 +27,7 @@ class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
     def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
     def start_service_probe(self, service_ids: Sequence[str]) -> None: ...
-    def wait_service_cache_ready(self, timeout: float | None = None) -> bool: ...
+    def post_operation(self, should_stop, should_interrupt): ...
 
 
 class RouteSubmitter:
@@ -66,40 +65,14 @@ class RouteSubmitter:
         if candidates:
             starter(candidates)
 
-    def _wait_cache_ready(self, should_stop, should_interrupt):
-        """Wait for the global cache probe; cancellation still vetoes POST."""
-        waiter = getattr(self.client, 'wait_service_cache_ready', None)
-        if waiter is None:
-            return True
-        deadline = time.monotonic() + _CACHE_READY_TIMEOUT
-        while True:
-            if should_stop() or should_interrupt():
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logging.warning(
-                    'Service cache gate still refreshing after %.1fs; '
-                    'continuing with submission',
-                    _CACHE_READY_TIMEOUT,
-                )
-                return True
-            if waiter(min(_CACHE_WAIT_SLICE, remaining)):
-                return True
-
     @contextmanager
     def _post_slot(self, should_stop, should_interrupt):
         """Hold one scheduler post slot for POST and installation confirmation."""
-        if getattr(self.client, "uses_operation_scheduler", False):
-            with self.client.post_operation(
-                    should_stop=should_stop,
-                    should_interrupt=should_interrupt,
-            ) as acquired:
-                yield acquired
-            return
-        if not self._wait_cache_ready(should_stop, should_interrupt):
-            yield False
-            return
-        yield True
+        with self.client.post_operation(
+                should_stop=should_stop,
+                should_interrupt=should_interrupt,
+        ) as acquired:
+            yield acquired
 
     def _submit(self, service: Service, path: CandidatePath,
                request_id: str | None = None) -> dict:
@@ -137,19 +110,45 @@ class RouteSubmitter:
     def _wait_installed(self, service_id, path, receipt, should_stop=lambda: False) -> bool | None:
         """True for installed, None for a confirmed mismatch, False to stop the batch."""
         expected_id = (receipt.get('data') or {}).get('pathId')
+        event_after_ts = int((receipt.get('data') or {}).get('effectiveTsUs') or 0)
+        wait_event = getattr(self.client, 'wait_path_changed', None)
+        event_mode = (
+            event_after_ts > 0
+            and callable(wait_event)
+            and bool(getattr(self.client, 'event_stream_attached', False))
+        )
         started = time.monotonic()
         attempts = 0
         while not should_stop():
-            if time.monotonic() - started >= _CONFIRM_TIMEOUT:
+            remaining = _CONFIRM_TIMEOUT - (time.monotonic() - started)
+            if remaining <= 0:
                 logging.warning('Stopping route batch: installation unconfirmed after %.1fs for %s',
                                 _CONFIRM_TIMEOUT, service_id)
                 return False
-            time.sleep(0.1)
+            if event_mode:
+                event = wait_event(
+                    service_id,
+                    event_after_ts,
+                    min(_EVENT_WAIT_SLICE, remaining),
+                )
+                if event is None:
+                    if should_stop():
+                        break
+                    # Path installation failures do not emit pathChanged. Probe
+                    # once after a quiet second so a stalled/rejected install is
+                    # detected without returning to 0.1s polling.
+                else:
+                    logging.info(
+                        'Path changed: service=%s event=%s elapsed=%.3fs',
+                        service_id,
+                        event.get('eventId'),
+                        time.monotonic() - started,
+                    )
+                    return True
+            else:
+                time.sleep(min(0.1, remaining))
             if should_stop():
                 break
-            if not getattr(self.client, "uses_operation_scheduler", False):
-                if not self._wait_cache_ready(should_stop, lambda: False):
-                    return False
             attempts += 1
             try:
                 response = self.client.get_json(f'/services/{service_id}/path')
@@ -288,9 +287,6 @@ class RouteSubmitter:
                 except (RequestException, KeyError, TypeError, ValueError) as error:
                     logging.warning('Could not verify conflicting path for %s: %s', sid, error)
                     continue
-                if not getattr(self.client, "uses_operation_scheduler", False):
-                    if not self._wait_cache_ready(should_stop, should_interrupt):
-                        break
                 try:
                     if should_stop() or should_interrupt():
                         break

@@ -52,7 +52,7 @@ async def create_agent_generation(
         controller: "SingleProcessController",
         generation: str,
 ) -> AgentGeneration:
-    sim_client = SimClient(use_operation_scheduler=True)
+    sim_client = SimClient()
     ops_agent = None
     resctl_agent = None
     try:

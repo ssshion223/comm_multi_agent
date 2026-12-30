@@ -5,9 +5,6 @@ import logging
 import threading
 import time
 
-from .service_cache_gate import ServiceCacheRefreshing
-
-
 PROBE_HTTP_TIMEOUT = 100.0
 PROBE_SLOW_SECONDS = 0.8
 POST_WINDOW_SECONDS = 4.0
@@ -22,6 +19,10 @@ COOLDOWN = "COOLDOWN"
 WAITING_POST = "WAITING_POST"
 SERVICE_READ = "SERVICE_READ"
 BACKOFF = "BACKOFF"
+
+
+class ServiceCacheRefreshing(RuntimeError):
+    """Raised when a service read cannot acquire the scheduler slot in time."""
 
 
 class ServiceOperationScheduler:

@@ -2,14 +2,15 @@ import requests
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from requests.exceptions import RequestException, Timeout
 from config.configuration import (
     sim_base_url,
     sim_token,
     sim_agent_id
 )
-from .service_cache_gate import ServiceCacheGate, ServiceCacheRefreshing
-from .service_operation_scheduler import ServiceOperationScheduler
+from .service_operation_scheduler import (
+    ServiceCacheRefreshing,
+    ServiceOperationScheduler,
+)
 
 SERVICE_DETAIL_TIMEOUT = 1.0
 SERVICE_BACKGROUND_RETRY_TIMEOUT = 2.0
@@ -25,7 +26,6 @@ class SimClient:
             timeout: float = 30,
             max_workers: int = 8,
             max_queries_persec: float = 100,
-            use_operation_scheduler: bool = False,
             ):
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
@@ -43,22 +43,13 @@ class SimClient:
             max_workers=max_workers,
             thread_name_prefix="sim_read"
         )
-        self._operation_scheduler = (
-            ServiceOperationScheduler(self)
-            if use_operation_scheduler
-            else None
-        )
-        self._service_cache_gate = (
-            None
-            if self._operation_scheduler is not None
-            else ServiceCacheGate(self)
-        )
+        self._operation_scheduler = ServiceOperationScheduler(self)
+        self._path_change_condition = threading.Condition()
+        self._path_change_events: dict[str, list[dict]] = {}
+        self._event_stream_attached = False
 
     def stop_service_operations(self):
-        if self._operation_scheduler is not None:
-            self._operation_scheduler.stop()
-        elif self._service_cache_gate is not None:
-            self._service_cache_gate.stop()
+        self._operation_scheduler.stop()
 
     def close(self):
         self.stop_service_operations()
@@ -69,10 +60,6 @@ class SimClient:
         for session in sessions:
             session.close()
 
-    @property
-    def uses_operation_scheduler(self):
-        return self._operation_scheduler is not None
-
     def get_json(
             self,
             path: str,
@@ -81,11 +68,7 @@ class SimClient:
             timeout: float | None = None,
             _service_gate: bool = True,
     ):
-        if (
-                self._operation_scheduler is not None
-                and _service_gate
-                and _is_service_query_path(path)
-        ):
+        if _service_gate and _is_service_query_path(path):
             started = time.monotonic()
             with self._operation_scheduler.service_read_batch():
                 response = self._get_json_unlocked(
@@ -179,32 +162,68 @@ class SimClient:
         return results
 
     def start_service_probe(self, service_ids):
-        if self._operation_scheduler is not None:
-            self._operation_scheduler.start(service_ids)
-        else:
-            self._service_cache_gate.start(service_ids)
+        self._operation_scheduler.start(service_ids)
 
     def seed_service_probe(self, service_ids):
-        if self._operation_scheduler is not None:
-            self._operation_scheduler.seed_candidates(service_ids)
-        else:
-            self._service_cache_gate.start(service_ids)
+        self._operation_scheduler.seed_candidates(service_ids)
 
     def finish_service_initialization(self):
-        if self._operation_scheduler is not None:
-            self._operation_scheduler.finish_initialization()
+        self._operation_scheduler.finish_initialization()
 
-    def wait_service_cache_ready(self, timeout=None):
-        if self._operation_scheduler is not None:
-            return self._operation_scheduler.wait_post_window(timeout)
-        return self._service_cache_gate.wait_ready(timeout)
+    def attach_event_stream(self):
+        with self._path_change_condition:
+            self._event_stream_attached = True
+            self._path_change_condition.notify_all()
+
+    def detach_event_stream(self):
+        with self._path_change_condition:
+            self._event_stream_attached = False
+            self._path_change_condition.notify_all()
+
+    @property
+    def event_stream_attached(self):
+        with self._path_change_condition:
+            return self._event_stream_attached
+
+    def note_events(self, events):
+        """Record path-change events received by the shared Ops event reader."""
+        path_changes = [
+            event for event in events
+            if event.get("type") == "service_state_changed"
+            and (event.get("payload") or {}).get("pathChanged") is True
+        ]
+        if not path_changes:
+            return
+        with self._path_change_condition:
+            for event in path_changes:
+                payload = event.get("payload") or {}
+                service_id = payload.get("serviceId")
+                ts_us = int(event.get("tsUs") or 0)
+                if not service_id or ts_us <= 0:
+                    continue
+                history = self._path_change_events.setdefault(service_id, [])
+                if history and history[-1].get("tsUs") == ts_us:
+                    continue
+                history.append(event)
+                del history[:-128]
+            self._path_change_condition.notify_all()
+
+    def wait_path_changed(self, service_id: str, after_ts_us: int,
+                          timeout: float):
+        """Wait for the next pathChanged event for a service after a timestamp."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._path_change_condition:
+            while True:
+                for event in self._path_change_events.get(service_id, ()):
+                    if int(event.get("tsUs") or 0) > after_ts_us:
+                        return event
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._path_change_condition.wait(min(remaining, 0.25))
 
     def post_operation(self, should_stop=lambda: False,
                        should_interrupt=lambda: False):
-        if self._operation_scheduler is None:
-            raise RuntimeError(
-                "post_operation is only available in single-process mode"
-            )
         return self._operation_scheduler.post_operation(
             should_stop=should_stop,
             should_interrupt=should_interrupt,
@@ -215,37 +234,12 @@ class SimClient:
             service_id: str,
             *,
             timeout: float | None = None,
-            wait: bool = False,
-            wait_timeout: float | None = 0,
     ):
-        if self._operation_scheduler is not None:
-            with self._operation_scheduler.service_read_batch():
-                return self._get_service_detail_unlocked(
-                    service_id,
-                    timeout=timeout,
-                )
-
-        gate = self._service_cache_gate
-        ready = gate.wait_ready(wait_timeout) if wait else gate.wait_ready(0)
-        if not ready:
-            raise ServiceCacheRefreshing(
-                f"service cache refreshing before /services/{service_id}"
+        with self._operation_scheduler.service_read_batch():
+            return self._get_service_detail_unlocked(
+                service_id,
+                timeout=timeout,
             )
-        try:
-            response = self.get_json(
-                path=f"/services/{service_id}",
-                timeout=self._timeout if timeout is None else timeout,
-            )
-        except (Timeout, RequestException) as error:
-            gate.mark_refresh(type(error).__name__)
-            raise
-        if response.get("code") in (2001, 2002):
-            gate.mark_refresh(f"code_{response.get('code')}")
-        elif response.get("code") == 0:
-            data = response.get("data") or {}
-            if data.get("status") != "running":
-                gate.rotate_probe(service_id)
-        return response
 
     def _get_service_detail_unlocked(
             self,
@@ -259,8 +253,7 @@ class SimClient:
             _service_gate=False,
         )
         if (
-                self._operation_scheduler is not None
-                and response.get("code") == 0
+                response.get("code") == 0
                 and (response.get("data") or {}).get("status") != "running"
         ):
             self._operation_scheduler.rotate_probe(service_id)
@@ -274,58 +267,29 @@ class SimClient:
             wait_timeout: float | None = SERVICE_REFRESH_TIMEOUT,
     ) -> tuple[dict[str, dict], dict[str, Exception]]:
         unique_ids = list(dict.fromkeys(service_ids))
-        if self._operation_scheduler is not None:
-            try:
-                with self._operation_scheduler.service_read_batch(
-                        timeout=wait_timeout,
-                ):
-                    futures = {
-                        self._executor.submit(
-                            self._get_service_detail_unlocked,
-                            _id,
-                            timeout=timeout,
-                        ): _id
-                        for _id in unique_ids
-                    }
-                    results: dict[str, dict] = {}
-                    errors: dict[str, Exception] = {}
-                    for future in as_completed(futures):
-                        _id = futures[future]
-                        try:
-                            results[_id] = future.result()
-                        except Exception as error:
-                            errors[_id] = error
-                    return results, errors
-            except ServiceCacheRefreshing as error:
-                return {}, {sid: error for sid in unique_ids}
-
-        gate = self._service_cache_gate
-        if not gate.wait_ready(wait_timeout):
-            error = ServiceCacheRefreshing("service cache did not become ready")
-            return {}, {sid: error for sid in service_ids}
-        futures = {
-            self._executor.submit(
-                self.get_service_detail,
-                _id,
-                timeout=timeout,
-                wait=False,
-            ): _id
-            for _id in unique_ids
-        }
-        results: dict[str, dict] = {}
-        errors: dict[str, Exception] = {}
-        for future in as_completed(futures):
-            _id = futures[future]
-            try:
-                results[_id] = future.result()
-            except Exception as error:
-                errors[_id] = error
-        if errors or any(
-                response.get("code") in (2001, 2002)
-                for response in results.values()
-        ):
-            gate.mark_refresh("detail_batch_refresh")
-        return results, errors
+        try:
+            with self._operation_scheduler.service_read_batch(
+                    timeout=wait_timeout,
+            ):
+                futures = {
+                    self._executor.submit(
+                        self._get_service_detail_unlocked,
+                        _id,
+                        timeout=timeout,
+                    ): _id
+                    for _id in unique_ids
+                }
+                results: dict[str, dict] = {}
+                errors: dict[str, Exception] = {}
+                for future in as_completed(futures):
+                    _id = futures[future]
+                    try:
+                        results[_id] = future.result()
+                    except Exception as error:
+                        errors[_id] = error
+                return results, errors
+        except ServiceCacheRefreshing as error:
+            return {}, {sid: error for sid in unique_ids}
     
     def _get_session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
