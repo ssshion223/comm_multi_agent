@@ -2,15 +2,16 @@
 
 Link bandwidth is the residual capacity available before this planning batch.
 """
-from itertools import combinations
+from itertools import combinations, product
 from math import fsum, prod
 from http_utility.config import route_priority_slack
 
-from ..data_class import CandidateResult, PlanningResult, RoutingState, FallbackPlanningResult, stable_paths
+from ..data_class import (CandidateResult, CongestionCost, PlanningResult,
+                          RoutingState, FallbackPlanningResult, stable_paths)
 
 
 class RoutePlanner:
-    """Select protected routes using directional resources, without topology or I/O."""
+    """Select protected routes, then reduce congestion without losing admissions."""
 
     def __init__(self, link_res):
         self.capacity = {rid: max(0, value) for rid, value in link_res.items()}
@@ -18,12 +19,14 @@ class RoutePlanner:
     def plan(self, state: RoutingState) -> dict:
         """LangGraph node: no candidate generation or fallback calls."""
         candidates = state['candidates']
-        result = self._plan(candidates, stable_paths(state))
+        result = self._plan(candidates, stable_paths(state), state.get("network_topo"))
         return {'planning_result': result, 'all_routes': dict(result.accepted),
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}
 
-    def _plan(self, candidates: list[CandidateResult], preferred=None) -> PlanningResult:
+    def _plan(self, candidates: list[CandidateResult], preferred=None, topology=None) -> PlanningResult:
         best, info = self._select_routes(candidates, preferred)
+        if topology is not None and best:
+            best = self._balance(candidates, best, preferred or {}, topology, info)
         result = PlanningResult(accepted=best, solver_info=info)
         for c in candidates:
             sid = c.service.service_id
@@ -33,6 +36,70 @@ class RoutePlanner:
                 for lid in best[sid].resource_ids:
                     result.link_load_bps[lid] = result.link_load_bps.get(lid, 0) + c.service.requirement.bandwidth_bps
         return result
+
+    def _balance(self, candidates, baseline, preferred, topology, info):
+        # Keep the original admission and stability decisions. Only redirect
+        # newly selected paths, never a retained unrelated service.
+        model = CongestionCost(topology, self.capacity)
+        options = {c.service.service_id: c for c in candidates}
+        demand = {s: options[s].service.requirement.bandwidth_bps for s in baseline}
+        movable = sorted((s for s, p in baseline.items()
+                          if preferred.get(s) != p.link_ids and len(options[s].paths) > 1),
+                         key=lambda s: (-demand[s], s))
+
+        def adjust(loads, sid, path, sign):
+            for rid in path.resource_ids:
+                loads[rid] = loads.get(rid, 0) + sign * demand[sid]
+
+        def rank(routes):
+            loads = {}
+            for sid, path in routes.items():
+                adjust(loads, sid, path, 1)
+            return (fsum(model.cost(k, v) for k, v in loads.items()),
+                    fsum(p.resource_cost for p in routes.values()),
+                    -fsum(p.score for p in routes.values()))
+
+        best = baseline.copy()
+        initial = key = rank(best)
+        method = "unchanged"
+        if movable and initial[0] > 0:
+            choices = [options[s].paths for s in movable]
+            if prod(map(len, choices)) * len(best) <= 8192:
+                method = "exact_fixed_admission"
+                for paths in product(*choices):
+                    trial = {**baseline, **dict(zip(movable, paths))}
+                    candidate = rank(trial)
+                    if candidate < key:
+                        best, key = trial, candidate
+            else:
+                method = "bounded_local_search"
+                loads = {}
+                for sid, path in best.items():
+                    adjust(loads, sid, path, 1)
+                for _ in range(4):
+                    changed = False
+                    for sid in movable:
+                        old = best[sid]
+                        adjust(loads, sid, old, -1)
+                        def marginal(path):
+                            return (model.increment(path, demand[sid], loads),
+                                    path.resource_cost, -path.score, path != old)
+                        best[sid] = min(options[sid].paths, key=marginal)
+                        adjust(loads, sid, best[sid], 1)
+                        changed |= best[sid] != old
+                    if not changed:
+                        break
+                key = rank(best)
+            if key[0] >= initial[0]:
+                best, key = baseline, initial
+        info.update(congestion_method=method, congestion_before=initial[0],
+                    congestion_after=key[0],
+                    congestion_changes=sum(best[s] != baseline[s] for s in best))
+        if method != "unchanged":
+            info["secondary_objectives_optimal"] = False
+            if info.get("status") == "optimal_within_candidate_set":
+                info["status"] = "heuristic_feasible"
+        return best
 
     def _select_routes(self, candidates, preferred=None):
         preferred = preferred or {}

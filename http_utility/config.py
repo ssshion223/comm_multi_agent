@@ -10,6 +10,9 @@ from uuid import uuid4
 # Maximum admitted priority points traded for path stability per event replan.
 route_priority_slack = max(0, int(os.getenv("ROUTE_PRIORITY_SLACK", "1")))
 
+# One writer posts at most once per 100 ms. Set to 1 for serial installation.
+route_install_slots = 1 if os.getenv("ROUTE_INSTALL_SLOTS", "2") == "1" else 2
+
 # Actual QoS monitoring. Set the interval to 0 to disable background polling.
 qos_poll_seconds = max(0.0, float(os.getenv("QOS_POLL_SECONDS", "5")))
 qos_failure_samples = max(1, int(os.getenv("QOS_FAILURE_SAMPLES", "3")))

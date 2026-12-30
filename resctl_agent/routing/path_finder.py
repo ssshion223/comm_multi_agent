@@ -2,7 +2,7 @@
 import math
 import logging
 from .access import endpoint_access, allowed_link
-from ..data_class import ClusterGraph, NetworkTopology, QoS
+from ..data_class import ClusterGraph, CongestionCost, NetworkTopology, QoS
 from ..data_class import CandidatePath, CandidateResult, Service, RoutingState
 
 
@@ -14,6 +14,7 @@ class PathFinder:
                  backbone_types=frozenset({"fiber", "satcom"})):
         self.topology, self.clusters = topology, clusters
         self.link_res = dict(link_res)
+        self.congestion = CongestionCost(topology, self.link_res)
         self.backbone_types = frozenset(backbone_types)
         names = ("delay_ms", "jitter_ms", "bandwidth_bps", "ber", "packet_loss_rate")
         self.weights = dict.fromkeys(names, 1.0)
@@ -142,5 +143,8 @@ class PathFinder:
                             extended = self._extend(q, t.directed_qos(lid, current, neighbor, self.link_res))
                             if self._feasible(extended, service.requirement):
                                 stack.append((phase, nodes + (neighbor,), links + (lid,), extended))
-        paths = sorted(found.values(), key=lambda p: (-p.score, p.resource_cost, p.link_ids))
+        # Keep all feasible alternatives, including longer bypasses.
+        paths = sorted(found.values(), key=lambda p: (
+            self.congestion.increment(p, service.requirement.bandwidth_bps, {}),
+            -p.score, p.resource_cost, p.link_ids))
         return CandidateResult(service, paths)

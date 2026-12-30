@@ -94,6 +94,10 @@ class ResctlDispatcher:
                     "type": "CHECK_INSTALLATION",
                     "payload": {"generation": os.getenv("AGENT_GENERATION", "")}
                 }, timeout=6)
+                if reply and reply["status"] == "installation_unconfirmed":
+                    for sid in reply["payload"].get("confirmed", ()):
+                        if sid not in payload["assigned_services"]:
+                            payload["assigned_services"].append(sid)
                 if reply and reply["status"] == "resolved":
                     checked = reply["payload"]
                     if checked.get("code") == 0 and checked["service_id"] not in payload["assigned_services"]:

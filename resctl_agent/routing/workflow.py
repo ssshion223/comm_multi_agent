@@ -6,7 +6,7 @@ from .fallback_planner import FallbackPlanner
 from .path_finder import PathFinder
 from .route_planner import RoutePlanner
 from .state import RoutingGraphState
-from .route_submitter import JsonTransport, RouteSubmitter
+from .route_submitter import InstallWindow, JsonTransport, RouteSubmitter
 
 
 class RoutingWorkflow:
@@ -17,7 +17,8 @@ class RoutingWorkflow:
         self.stopping = Event()
         self.interrupt = Event()
         self._control = Lock()
-        self._writer = Lock()
+        self._window = InstallWindow()
+        self._writer = self._window.writer
         self.latest_sequence = self.ready_sequence = 0
         self._holds = {}
         self._latest = None
@@ -73,6 +74,8 @@ class RoutingWorkflow:
 
     def check_installation(self):
         with self._writer:
+            if self._window.active:
+                return {"status": "installation_unconfirmed", "payload": {}}
             pending = self._pending_installation
             if pending is None:
                 return {"status": "resolved", "payload": {}}
@@ -80,9 +83,15 @@ class RoutingWorkflow:
             metrics.emit("recheck", sid=pending["service_id"], code=code, request=pending.get("request"))
             if code is None:
                 return {"status": "installation_unconfirmed", "payload": {"service_id": pending["service_id"]}}
-            self._pending_installation = None
+            if self._window.unknown:
+                self._window.unknown.popleft()
+            self._pending_installation = next(iter(self._window.unknown), None)
             if code in (2001, 2002):
                 return {"status": "batch_stopped", "payload": {"code": code}}
+            if self._pending_installation:
+                return {"status": "installation_unconfirmed",
+                        "payload": {"service_id": self._pending_installation["service_id"],
+                                    "confirmed": [pending["service_id"]] if code == 0 else []}}
             return {"status": "resolved", "payload": {"code": code, "service_id": pending["service_id"]}}
 
     def _route_submitter(self, state: RoutingGraphState) -> dict:
@@ -96,7 +105,7 @@ class RoutingWorkflow:
         def replaced():
             return self.interrupt.is_set() or seq < self.ready_sequence
 
-        # An in-flight POST must finish confirmation before the next writer starts.
+        # A retiring plan yields the writer while its installations finish.
         with self._writer:
             if self._pending_installation is not None:
                 return dict(modified_service_ids=[], submission_stop_code=None,
@@ -108,7 +117,7 @@ class RoutingWorkflow:
                             submission_receipts={}, submission_request_ids={})
             metrics.emit("handover", seq=seq)
             result = RouteSubmitter.run(state, self.client, self.stopping.is_set, replaced,
-                                        lambda sid, path: self._held(seq, sid, path))
+                                        lambda sid, path: self._held(seq, sid, path), window=self._window)
             if result["submission_stop_code"] in (2001, 2002) or result.get("installation_unconfirmed"):
                 self._pending_installation = result.get("pending_installation")
                 self._stop_code = result["submission_stop_code"]

@@ -1,5 +1,6 @@
 """Standalone routing data contracts."""
 from dataclasses import dataclass, field, replace
+from math import fsum
 from typing import Mapping, TypedDict
 
 @dataclass
@@ -100,6 +101,39 @@ class CandidatePath:
     score: float
     resource_cost: float  # requested bandwidth * hops, in bit/s-link
     resource_ids: tuple[str, ...]
+
+
+class CongestionCost:
+    """Directional cost above 80% utilization, relative to background traffic."""
+
+    def __init__(self, topology, residual):
+        self.residual = residual
+        self.capacity = {rid: topology.links[rid[4:]].link_qos.bandwidth_bps
+                         for rid in residual if rid[4:] in topology.links}
+        self.cache = {}
+
+    @staticmethod
+    def _penalty(ratio):
+        if ratio <= 0.8:
+            return 0.0
+        return ratio * ratio / (1.0 - ratio + 0.001) - 0.64 / 0.201
+
+    def cost(self, rid, load):
+        if not load:
+            return 0.0
+        key = (rid, load)
+        if key not in self.cache:
+            available = self.residual[rid]
+            total = self.capacity.get(rid, 0)
+            if total <= 0 or load > available:
+                return float("inf")
+            self.cache[key] = (self._penalty(1 - (available - load) / total)
+                               - self._penalty(1 - available / total))
+        return self.cache[key]
+
+    def increment(self, path, demand, loads):
+        return fsum(self.cost(rid, loads.get(rid, 0) + demand)
+                    - self.cost(rid, loads.get(rid, 0)) for rid in path.resource_ids)
 
 
 @dataclass
