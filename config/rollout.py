@@ -2,7 +2,12 @@
 from dataclasses import dataclass
 
 STARTUP_SECONDS = 300.0
+STARTUP_INITIAL_WINDOW = 10
+STARTUP_MIN_WINDOW = 5
+STARTUP_MAX_WINDOW = 16
+STARTUP_PROBES = 4  # concurrent confirmation GETs, independent of install slots
 INITIAL_WINDOW = 4  # three normal slots plus one held for an emergency
+MIN_WINDOW = 2
 MAX_WINDOW = 6
 CONFIRM_TIMEOUT = 120.0
 

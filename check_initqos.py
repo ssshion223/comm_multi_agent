@@ -1,7 +1,7 @@
 """Integration checks for bounded initialization and interrupt/resume."""
 import asyncio
 from unittest.mock import patch
-from config.rollout import INITIAL_WINDOW, MAX_WINDOW
+from config.rollout import STARTUP_INITIAL_WINDOW, STARTUP_MAX_WINDOW
 from replay_local import setup, path_data, SimClock
 from resctl_agent.routing import route_submitter as submit
 
@@ -19,7 +19,7 @@ async def check_window():
         pid = f"S{next_id[0]:04d}"
         pending[sid] = {"path": path_data([s["id"] for s in body["segments"]], pid),
                         "polls": 0}
-        assert len(pending) <= MAX_WINDOW
+        assert len(pending) <= STARTUP_MAX_WINDOW
         return dict(code=0, data=dict(pathId=pid, result="accepted"))
 
     def get(path):
@@ -42,7 +42,7 @@ async def check_window():
         await flow.network_initialize()
     print("initial fast path posts", len(posts), "first GET after", first_get_after[0])
     assert len(posts) > 1
-    assert first_get_after[0] == INITIAL_WINDOW - 1 < len(posts)
+    assert first_get_after[0] == STARTUP_INITIAL_WINDOW - 1 < len(posts)
     assert not pending
 
 

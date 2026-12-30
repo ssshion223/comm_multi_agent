@@ -1,5 +1,6 @@
 """Routing graph submission node and transport adapter."""
-from config.rollout import CONFIRM_TIMEOUT, STARTUP, STEADY, OBSERVE_MAX
+from concurrent.futures import FIRST_COMPLETED, wait
+from config.rollout import CONFIRM_TIMEOUT, STARTUP, STEADY, OBSERVE_MAX, STARTUP_PROBES
 from .rollout import Moves, Rollout, Ticket
 from .switch_guard import SwitchGuard
 from typing import Protocol
@@ -89,8 +90,10 @@ class RouteSubmitter:
             return 4 * len(new_switches)
         return 4 * (len(old_switches | new_switches) + len(new_switches))
 
-    def _read(self, sid):
+    def _read(self, sid, probe=None):
         try:
+            if probe is not None:
+                return probe.result()
             path = f"/services/{sid}/path"
             if hasattr(self.client, "probe_path"):
                 return self.client.probe_path(path)
@@ -182,7 +185,8 @@ class RouteSubmitter:
     def _poll(self, sid, moves, inherited):
         rollout = moves.rollout
         ticket = rollout.active[sid]
-        reply = self._read(sid)
+        reply = self._read(sid, ticket.probe)
+        ticket.probe = None
         code = reply.get("code")
         now = time.monotonic()
         age = now - ticket.started
@@ -233,6 +237,37 @@ class RouteSubmitter:
         rollout.waiting_since.pop(sid, None)
         logging.info("Path installed: service=%s pathId=%s elapsed=%.3fs", sid, data.get("pathId"), age)
 
+    def _await_probe(self, rollout, moves, inherited, deadline, should_interrupt):
+        """After filling available POST slots, race due GETs on independent paths.
+
+        Only the scheduling thread applies replies. Each ticket holds at most
+        one read, so an interrupt cannot drop the read or free bandwidth twice.
+        """
+        active = rollout.active
+        reading = [ticket.probe for ticket in active.values() if ticket.probe is not None]
+        queued = sorted((ticket.next_poll, sid) for sid, ticket in active.items()
+                        if ticket.probe is None)
+        now = time.monotonic()
+        pause = min(.05, deadline - now)
+        async_read = getattr(self.client, "probe_path_async", None) if rollout.startup else None
+        for due, sid in queued:
+            if due > now:
+                pause = min(pause, due - now)
+                break
+            if not async_read:
+                self._poll(sid, moves, sid in inherited)
+                return
+            if len(reading) >= STARTUP_PROBES or should_interrupt():
+                break
+            probe = async_read(f"/services/{sid}/path")
+            active[sid].probe = probe
+            reading.append(probe)
+        if pause > 0 and not should_interrupt():
+            if reading:
+                wait(reading, timeout=pause, return_when=FIRST_COMPLETED)
+            else:
+                time.sleep(pause)
+
     def _schedule(self, state, rollout, should_stop, should_interrupt, blocks, emergency, recovery):
         protected = state["planning_result"].accepted
         fallback = state["fallback_result"].routes
@@ -253,6 +288,7 @@ class RouteSubmitter:
             pending = self.guard.admit(pending, routes, moves)
             self.decisions = moves.decisions
         remaining = state.get("startup_remaining", 0.)
+        rollout.set_phase(remaining > 0)
         budget = min(remaining, STARTUP.review) if remaining > 0 else STEADY.review
         deadline = start + (min(3., budget) if self.impacts else budget)
 
@@ -265,8 +301,19 @@ class RouteSubmitter:
 
         logging.info("ROLLOUT ready=%d inherited=%d slots=%d startup_remaining=%.1f focused=%s",
                      len(pending), len(inherited), rollout.window, remaining, bool(self.impacts))
+        peak = len(inherited)
+        waits = {}
         while pending or rollout.active:
             if interrupted() or self.submission_stop_code or self.follow_up:
+                break
+            # Apply every available result before admitting another move. A
+            # slow read on one path must not delay an unrelated completion.
+            for sid, ticket in list(rollout.active.items()):
+                if ticket.probe is not None and ticket.probe.done():
+                    self._poll(sid, moves, sid in inherited)
+                    if self.submission_stop_code:
+                        break
+            if self.submission_stop_code or self.follow_up or interrupted():
                 break
             now = time.monotonic()
             if now >= deadline:
@@ -281,20 +328,21 @@ class RouteSubmitter:
                 pending.remove(sid)
                 if not stale(sid):
                     self._post_move(sid, routes[sid], moves, lambda: stale(sid))
+                    peak = max(peak, len(rollout.active))
                 continue
             if not rollout.active:
                 if pending:
                     logging.info("DEFER capacity_or_backoff=%s", sorted(pending))
                     self.follow_up = any(rollout.retry_after.get(k, 0) > now for k in pending)
                 break
-            sid = min(rollout.active, key=lambda k: rollout.active[k].next_poll)
-            delay = rollout.active[sid].next_poll - now
-            if delay > 0:
-                if should_interrupt():
-                    break
-                time.sleep(min(delay, .1))
-                continue
-            self._poll(sid, moves, sid in inherited)
+            if should_interrupt():
+                break
+            reason = moves.blocked_by if pending else 'confirm_only'
+            self._await_probe(rollout, moves, inherited, deadline, should_interrupt)
+            waits[reason] = waits.get(reason, 0.) + time.monotonic() - now
+        logging.info("ROLLOUT_END peak_inflight=%d slots=%d outstanding=%d pending=%d wait_s=%s",
+                     peak, rollout.window, len(rollout.active), len(pending),
+                     {k: round(v, 3) for k, v in waits.items()})
         if inherited.difference(rollout.active):
             self.follow_up = True
         if should_interrupt():
