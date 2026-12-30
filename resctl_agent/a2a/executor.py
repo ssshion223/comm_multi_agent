@@ -6,6 +6,20 @@ from ..body import ResctlAgent
 from .serializer import decode_input
 
 
+def recovery_hints(result):
+    """Compress ranked candidates to one cover of the reachable links."""
+    hints = {}
+    for c in result.get("candidates", ()):
+        covered, paths = set(), []
+        for path in c.paths:
+            if not covered.issuperset(path.link_ids):
+                paths.append(list(path.link_ids))
+                covered.update(path.link_ids)
+        if paths:
+            hints[c.service.service_id] = paths
+    return hints
+
+
 class ResctlAgentExecutor(BaseAgentExecutor):
     def __init__(self, resctl_agent: ResctlAgent):
         super().__init__()
@@ -74,6 +88,7 @@ class ResctlAgentExecutor(BaseAgentExecutor):
                 }, "error": None}
             return {"status": "interrupted" if interrupt.is_set() else "success", "payload": {
                 "assigned_services": list(result["modified_service_ids"]),
+                "recovery_hints": recovery_hints(result),
                 "confirmed_changes": result.get("confirmed_changes", {}),
                 "follow_up": result.get("follow_up", False),
             }, "error": None}

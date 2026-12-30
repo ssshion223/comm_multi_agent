@@ -313,6 +313,7 @@ class LinkBudgetAnalyzer:
 
         with self.services_lock:
             services = self.services_snapshot()
+            self.feedback.decorate(services)
             for sid, path in self._budget_paths.items():
                 services[sid].paths = path
 

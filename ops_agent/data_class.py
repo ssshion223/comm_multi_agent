@@ -66,6 +66,7 @@ class Service:
     path_history: dict[str, dict[str, float]] | None = None
     stable_path: bool = False
     cooldown: bool = False
+    switch_info: dict | None = None
 
 @dataclass
 class Event:

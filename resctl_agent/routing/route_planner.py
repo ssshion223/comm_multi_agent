@@ -19,7 +19,33 @@ class RoutePlanner:
         """LangGraph node: no candidate generation or fallback calls."""
         candidates = state['candidates']
         result = self._plan(candidates)
-        result.accepted, result.link_load_bps, stats = Quality(state).refine(result.accepted, candidates)
+        quality = Quality(state)
+        result.accepted, result.link_load_bps, stats = quality.refine(result.accepted, candidates)
+        # Retry a proven incumbent only inside the feasible candidate set.
+        # Never evict another admitted service to undo an optional switch.
+        for c in candidates:
+            s = c.service
+            sid = s.service_id
+            target = (s.switch_info or {}).get("rollback")
+            if not target or sid not in result.accepted or s.qos_meet is not False:
+                continue
+            if target in s.switch_info.get("blocked", {}):
+                continue
+            old = result.accepted[sid]
+            back = next((p for p in c.paths if '/'.join(p.link_ids) == target), None)
+            if not back or back.link_ids == old.link_ids:
+                continue
+            need = s.requirement.bandwidth_bps
+            loads = dict(result.link_load_bps)
+            for k in old.resource_ids:
+                loads[k] -= need
+            if any(loads.get(k, 0) + need > self.capacity[k] for k in back.resource_ids):
+                continue
+            for k in back.resource_ids:
+                loads[k] = loads.get(k, 0) + need
+            result.accepted[sid] = back
+            result.link_load_bps = {k: v for k,v in loads.items() if v}
+            stats.setdefault("rollback_selected", []).append(sid)
         result.solver_info.update(stats)
         return {'planning_result': result, 'all_routes': dict(result.accepted),
                 'fallback_result': FallbackPlanningResult(solver_info={'method': 'not_required'})}

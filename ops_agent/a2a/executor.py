@@ -27,8 +27,9 @@ class OpsAgentExecutor(BaseAgentExecutor):
             result = await self.ops_agent.perception_sync_net_state()
         if message_type == "OPS_REPORT_CONTEXT":
             changes = request["payload"].get("confirmed_changes")
-            if changes:
-                await self.ops_agent.perception_workflow.confirm_installed(changes)
+            hints = request["payload"].get("recovery_hints")
+            if changes or hints:
+                await self.ops_agent.perception_workflow.confirm_installed(changes or {}, hints)
             seq = request["payload"].get("ack_seq")
             if seq is not None:
                 self.ops_agent.perception_workflow.impacts.acknowledge(seq)

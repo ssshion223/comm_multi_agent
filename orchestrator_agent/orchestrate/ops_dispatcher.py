@@ -31,6 +31,7 @@ class OpsDispatcher:
             "type": "OPS_REPORT_CONTEXT",
             "payload": {
                 "ack_seq": state.get("ack_seq"),
+                "recovery_hints": state.get("recovery_hints", {}),
                 "confirmed_changes": state.get("confirmed_changes", {}),
                 "assigned_services": state.get("assigned_services")
             }

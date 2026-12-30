@@ -41,12 +41,20 @@ class Impacts:
                 self._seq += 1
                 self._pending[self._seq] = (event.get("eventId") or str(event.get("tsUs", self._seq)), targets)
 
+    def add_recovery(self, event, hits):
+        with self._lock:
+            self._seq += 1
+            eid = event.get("eventId") or str(event.get("tsUs", self._seq))
+            self._pending[self._seq] = (eid, set(hits))
+
     def snapshot(self):
         with self._lock:
             by_service = {}
             for eid, targets in self._pending.values():
                 for sid in sorted(targets):
-                    by_service.setdefault(sid, []).append(eid)
+                    ids = by_service.setdefault(sid, [])
+                    if eid not in ids:
+                        ids.append(eid)
             return self._seq, by_service
 
     def acknowledge(self, seq):

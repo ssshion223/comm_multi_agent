@@ -60,6 +60,7 @@ class RoutingWorkflow:
     def _route_submitter(self, state: RoutingGraphState) -> dict:
         return RouteSubmitter.run(state, self.client, self.stopping.is_set, self.interrupt.is_set,
                                   blocks=self.interrupt.blocks, emergency=self.interrupt.emergency,
+                                  recovery=lambda: "@recovery" in self.interrupt.changed,
                                   rollout=self.rollout,
                                   initial=bool(state.get("initialization", False)))
 

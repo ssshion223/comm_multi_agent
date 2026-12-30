@@ -19,3 +19,13 @@ class FeedbackPolicy:
 
 STARTUP = FeedbackPolicy(10, 4, 20, 20, 30, 60)
 STEADY = FeedbackPolicy(12, 6, 60, 45, 60, 180)
+
+# Seconds unless otherwise specified. These are routing heuristics, not scores.
+SWITCH_SETTLE = 5.
+OBSERVE_MIN = 15.
+OBSERVE_MAX = 30.
+MIN_SAMPLES = 3
+RATE_DROP = .20
+FAILED_HOLDS = (120., 300., 600.)
+ROLLBACK_TTL = 45.
+MIN_GAIN = .15

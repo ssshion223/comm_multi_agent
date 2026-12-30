@@ -1,6 +1,7 @@
 import asyncio
 from .impact import Impacts, path_echo
 from .network_sensor import NetworkSensor
+from .recovery_index import RecoveryIndex
 import logging
 from .topology_manager import TopologyManager
 from .link_budget_analyzer import LinkBudgetAnalyzer
@@ -14,6 +15,7 @@ class PerceptionWorkflow:
         self.link_budget_analyzer = LinkBudgetAnalyzer()
         self.report_event_queue = report_event_queue
         self.impacts = Impacts()
+        self.recovery = RecoveryIndex()
         self._retry_events = []
         self.network_sensor.known = self.link_budget_analyzer.running_ids
         self._initial_ready = False
@@ -46,17 +48,22 @@ class PerceptionWorkflow:
             self.network_sensor.start_event_poll()
             logging.info("OPS data loaded; QoS retry and event polling started")
 
-    async def confirm_installed(self, changes):
+    async def confirm_installed(self, changes, hints=None):
         """Use read-back results even when the pathChanged echo is delayed."""
         async with self._sync_lock:
             analyzer = self.link_budget_analyzer
             with analyzer.services_lock:
+                if hints:
+                    self.recovery.remember(hints, analyzer.services)
                 for sid, entry in changes.items():
                     svc = analyzer.services.get(sid)
                     if (svc and svc.status and list(svc.paths) == entry["before"]
                             and entry["before"] != entry["after"]):
                         svc.paths = list(entry["after"])
                         svc.cooldown, svc.stable_path, svc.qos_meet = True, False, None
+                    if (entry.get("switch") and svc and svc.status
+                            and list(svc.paths) == entry["after"]):
+                        analyzer.feedback.installed(svc, entry)
 
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
@@ -84,6 +91,10 @@ class PerceptionWorkflow:
                 updates[sid] = {**event, "payload": {**payload, "pathChanged": changed}}
             events = others + list(updates.values())
             self._retry_events = events
+            analyzer = self.link_budget_analyzer
+            with analyzer.services_lock:
+                self.recovery.before(events, self.topology_manager.topology, analyzer.services)
+                analyzer.feedback.topology_change(events, self.topology_manager.topology)
             self.topology_manager.topo_event_update(events)
             deferred = []
             updated_service_ids = self.link_budget_analyzer.service_event_update(
@@ -94,6 +105,11 @@ class PerceptionWorkflow:
                     self.link_budget_analyzer.services_snapshot(),
                     service_ids=updated_service_ids,
                 )
+            with analyzer.services_lock:
+                for event, hits in self.recovery.recover(events, self.topology_manager.topology,
+                                                         analyzer.services):
+                    self.impacts.add_recovery(event, hits)
+                    analyzer.feedback.recovered(hits)
             self._retry_events = deferred
             return {"sync_net_state": True, "error": None}
         except Exception:

@@ -1,10 +1,12 @@
 """Capacity-aware route refinement. All resources are directional, in bits/s."""
 from collections import defaultdict
 from math import fsum
+from .switch_guard import SwitchGuard
 
 
 class Quality:
     def __init__(self, state):
+        self.guard = SwitchGuard(state)
         self.services = state['services']
         self.residual = state['link_res']
         self.capacity = {lid: max(1, e.link_qos.bandwidth_bps)
@@ -94,6 +96,7 @@ class Quality:
         switch = 0.
         if s.paths and tuple(s.paths) != path.link_ids:
             switch = .18 + .55*s.stable_path + 1.5*s.cooldown
+            switch += self.guard.bias(sid, path)
             # A shared last-mile failure cannot be solved by changing only
             # healthy transit hops. Penalize moving away from the incumbent
             # if it keeps every stressed hop with no estimated relief.
@@ -162,7 +165,13 @@ class Quality:
                 ranked = sorted(eligible, key=lambda p:rank(sid,p,base))
                 shortlist = ranked[:12]
                 current = tuple(self.services[sid].paths)
-                shortlist.extend(p for p in ranked[12:] if p.link_ids == current)
+                target = (self.services[sid].switch_info or {}).get('rollback')
+                shortlist.extend(p for p in ranked[12:] if p.link_ids == current
+                                 or (target and '/'.join(p.link_ids) == target))
+                if self.guard.hot[sid] and self.services[sid].qos_meet is False:
+                    bypass = next((p for p in ranked if self.guard.hot[sid].isdisjoint(p.resource_ids)), None)
+                    if bypass and bypass not in shortlist:
+                        shortlist.append(bypass)
                 for p in shortlist:
                     if p.link_ids == old.link_ids:
                         continue

@@ -80,6 +80,7 @@ class OrchestrateWorkflow:
             # will sync OPS next, without restarting initial acquisition.
             if response.get("status") in ("success", "interrupted"):
                 return {
+                    "recovery_hints": response["payload"].get("recovery_hints", {}),
                     "confirmed_changes": response["payload"].get("confirmed_changes", {}),
                     "follow_up": response["status"] == "interrupted" or response["payload"].get("follow_up", False),
                     "ack_seq": (state["ops_snapshot"].get("impact_seq")

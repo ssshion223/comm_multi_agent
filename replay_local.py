@@ -11,6 +11,7 @@ import time
 import queue
 
 from ops_agent.perception.workflow import PerceptionWorkflow
+from ops_agent.perception import feedback
 from ops_agent.a2a.executor import OpsAgentExecutor
 from orchestrator_agent.orchestrate.workflow import OrchestrateWorkflow
 from resctl_agent.a2a.executor import ResctlAgentExecutor
@@ -145,7 +146,8 @@ async def replay(script="script-04"):
     submit._ACCEPTED_PATHS.clear()
     submit._CONFIRMED_AT.clear()
     clock = SimClock(api)
-    with patch.object(submit, "time", clock):
+    wf.link_budget_analyzer.feedback.started_at = clock.monotonic()
+    with patch.object(submit, "time", clock), patch.object(feedback, "time", clock):
         await flow.network_initialize()
         print("initial POSTs", len(api.posts), flush=True)
         for i, e in enumerate(events, 1):

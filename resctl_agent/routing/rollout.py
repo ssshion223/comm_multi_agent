@@ -31,6 +31,7 @@ class Ticket:
     next_poll: float
     polls: int = 0
     slow: bool = False
+    switch: dict | None = None
 
 
 class Rollout:
@@ -40,6 +41,7 @@ class Rollout:
         self.window = INITIAL_WINDOW
         self.fast = 0
         self.seconds_per_op = None
+        self.service_seconds = {}
         self.last_cut = float("-inf")
         self.retry_after = {}
 
@@ -70,8 +72,11 @@ class Rollout:
             self.last_cut = now
             logging.info("WINDOW slots=%d cause=%s", self.window, reason)
 
-    def completed(self, item, now):
+    def completed(self, item, now, sid=None):
         elapsed = max(.01, now - item.started)
+        if sid is not None:
+            typical_s = self.service_seconds.get(sid, elapsed)
+            self.service_seconds[sid] = .6 * typical_s + .4 * elapsed
         per_op = elapsed / max(1, item.work)
         typical = self.seconds_per_op or per_op
         self.seconds_per_op = .8 * typical + .2 * per_op
@@ -101,6 +106,7 @@ class Moves:
         self.work, self.rollout = work, rollout
         self.used, self.final = Counter(), Counter()
         self.broken = set()
+        self.decisions = {}
         for sid, svc in self.services.items():
             if not svc.status:
                 continue
@@ -130,10 +136,17 @@ class Moves:
         for k in self.old[sid] - self.new[sid]:
             self.used[k] -= self.demand[sid]
 
+    def seconds(self, sid):
+        estimate = self.work[sid] * (self.rollout.seconds_per_op or .1)
+        measured = self.rollout.service_seconds.get(sid, estimate)
+        return max(.25, .5*estimate + .5*measured)
+
     def urgency(self, sid):
+        if sid in self.decisions:
+            return self.decisions[sid].tier
         if sid in self.broken:
-            return 0
-        return 1 if sid in self.impacts or self.services[sid].qos_meet is False else 2
+            return 0 if self.services[sid].paths else 1
+        return 2 if sid in self.impacts or self.services[sid].qos_meet is False else 4
 
     def choose(self, pending, now, fallback):
         # A blocked consumer delegates urgency to a feasible release move,
@@ -173,7 +186,7 @@ class Moves:
             age = max(0., now - self.rollout.waiting_since[sid])
             # Estimate installation time from switch operations, then calibrate
             # with completions. Waiting increases priority within the same tier.
-            seconds = max(.25, self.work[sid] * (self.rollout.seconds_per_op or .1))
+            seconds = self.seconds(sid)
             efficiency = svc.priority * deficit * (1 + age / 30.) / seconds
             relief = sum(min(self.demand[sid], max(0, self.used[k] - self.cap[k]))
                          for k in self.old[sid] - self.new[sid])
@@ -185,5 +198,5 @@ class Moves:
             return None
         sid = min(ready, key=rank)
         # A congested window retains one ordinary slot and one emergency slot.
-        limit = self.rollout.window - int(urgency[sid] != 0)
+        limit = self.rollout.window - int(urgency[sid] > 1)
         return sid if len(self.rollout.active) < limit else None

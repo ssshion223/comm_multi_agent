@@ -1,6 +1,7 @@
 """Routing graph submission node and transport adapter."""
-from config.rollout import CONFIRM_TIMEOUT, STARTUP, STEADY
+from config.rollout import CONFIRM_TIMEOUT, STARTUP, STEADY, OBSERVE_MAX
 from .rollout import Moves, Rollout, Ticket
+from .switch_guard import SwitchGuard
 from typing import Protocol
 from uuid import uuid4
 import logging
@@ -30,6 +31,7 @@ class RouteSubmitter:
         self.receipts: dict[str, dict] = {}
         self.request_ids: dict[str, str] = {}
         self.changes = {}
+        self.decisions = {}
         self.follow_up = False
         self.submission_stop_code: int | None = None
 
@@ -44,8 +46,10 @@ class RouteSubmitter:
             'segments': [{'type': 'link', 'id': lid} for lid in path.link_ids],
         }
         try:
-            logging.info("Route POST: service=%s request=%s observedEvents=%s",
-                         service.service_id, request_id, self.impacts.get(service.service_id, []))
+            decision = self.decisions[service.service_id]
+            logging.info("Route POST: service=%s request=%s observedEvents=%s tier=P%d reason=%s",
+                         service.service_id, request_id, self.impacts.get(service.service_id, []),
+                         decision.tier, decision.reason)
             post = getattr(self.client, "post_path", self.client.post_json)
             response = post(f'/services/{service.service_id}/path', body)
         except HTTPError as error:
@@ -126,12 +130,19 @@ class RouteSubmitter:
                 self.follow_up = True
                 return
             _ACCEPTED_PATHS.pop(sid, None)
-        if (sid not in self.impacts and sid in self.feasible_current
+        if (self.decisions[sid].tier == 4 and sid not in self.impacts and sid in self.feasible_current
                 and cached == old and svc.qos_meet is not False
                 and time.monotonic() - _CONFIRMED_AT.get(sid, -1e9) < _SETTLE_SECONDS):
             return
         if interrupted():
             return
+        # Long batches can change the measured cost before a queued move starts.
+        if self.decisions[sid].reason in ('target_gain', 'explore'):
+            fresh = self.guard.decide(sid, path, moves.seconds(sid), sid in moves.broken)
+            if not fresh.send:
+                logging.info("SWITCH_DECISION service=%s action=hold reason=cost_changed", sid)
+                return
+            self.decisions[sid] = fresh
         started = time.monotonic()
         try:
             receipt = self._submit(svc, path)
@@ -156,9 +167,17 @@ class RouteSubmitter:
         if code == 2003:
             rollout.congested(time.monotonic(), "post_busy")
         moves.reserve(sid)
+        decision = self.decisions[sid]
+        info = svc.switch_info or {}
+        # Freeze the pre-change baseline with the request, including across preemption.
+        switch = dict(n=info.get('n', 0), rate=info.get('rate', 0.),
+                      prior_bad=info.get('prior_bad', False), counted=info.get('counted', False),
+                      can_return=(decision.tier >= 2 and decision.reason != 'rollback'
+                                  and started - self.batch_start <= OBSERVE_MAX),
+                      request=self.request_ids[sid], reason=decision.reason)
         rollout.active[sid] = Ticket(
             path, old, moves.old[sid] | moves.new[sid], moves.demand[sid],
-            self.request_ids[sid], receipt, started, moves.work[sid], started + .15)
+            self.request_ids[sid], receipt, started, moves.work[sid], started + .15, switch=switch)
 
     def _poll(self, sid, moves, inherited):
         rollout = moves.rollout
@@ -208,18 +227,20 @@ class RouteSubmitter:
             "code": 0, "data": {"result": "confirmed_after_transport_error"}}
         _ACCEPTED_PATHS[sid] = live
         _CONFIRMED_AT[sid] = now
-        rollout.completed(ticket, now)
+        if ticket.switch:
+            self.changes[sid]['switch'] = dict(ticket.switch, elapsed=age, confirmed_at=now)
+        rollout.completed(ticket, now, sid)
         rollout.waiting_since.pop(sid, None)
         logging.info("Path installed: service=%s pathId=%s elapsed=%.3fs", sid, data.get("pathId"), age)
 
-    def _schedule(self, state, rollout, should_stop, should_interrupt, blocks, emergency):
+    def _schedule(self, state, rollout, should_stop, should_interrupt, blocks, emergency, recovery):
         protected = state["planning_result"].accepted
         fallback = state["fallback_result"].routes
         if protected.keys() & fallback.keys():
             raise ValueError("Protected and fallback routes overlap")
         routes = {**protected, **fallback}
         services = state["services"]
-        start = time.monotonic()
+        start = self.batch_start = time.monotonic()
         work = {sid: self._installation_work(services[sid], path, state["network_topo"])
                 for sid, path in routes.items()}
         moves = Moves(state, routes, work, rollout, start)
@@ -227,6 +248,10 @@ class RouteSubmitter:
         pending = {sid for sid, path in routes.items()
                    if sid not in inherited and services[sid].status
                    and tuple(services[sid].paths) != tuple(path.link_ids)}
+        if pending:
+            self.guard = SwitchGuard(state)
+            pending = self.guard.admit(pending, routes, moves)
+            self.decisions = moves.decisions
         remaining = state.get("startup_remaining", 0.)
         budget = min(remaining, STARTUP.review) if remaining > 0 else STEADY.review
         deadline = start + (min(3., budget) if self.impacts else budget)
@@ -248,6 +273,10 @@ class RouteSubmitter:
                 self.follow_up = True
                 break
             sid = moves.choose(pending, now, fallback) if pending else None
+            if recovery() and (sid is None or moves.urgency(sid) > 1):
+                # Yield low-priority work at a safe boundary. Keep active tickets.
+                self.follow_up = True
+                break
             if sid is not None:
                 pending.remove(sid)
                 if not stale(sid):
@@ -275,7 +304,7 @@ class RouteSubmitter:
     @classmethod
     def run(cls, state, client: JsonTransport | None = None, should_stop=lambda: False,
             should_interrupt=lambda: False, blocks=None, initial: bool = False,
-            rollout=None, emergency=None) -> dict:
+            rollout=None, emergency=None, recovery=lambda: False) -> dict:
         """Use invocation-local receipts and close only an internally owned client."""
         if client is None:
             from http_utility.sim_client import SimClient
@@ -293,7 +322,11 @@ class RouteSubmitter:
             if emergency is None:
                 emergency = should_interrupt if blocks is None else lambda: False
             submitter._schedule(state, rollout or Rollout(), should_stop, should_interrupt,
-                                blocks, emergency)
+                                blocks, emergency, recovery)
+            for entry in submitter.changes.values():
+                if 'switch' in entry:
+                    info = entry['switch']
+                    info['age'] = max(0., time.monotonic() - info.pop('confirmed_at'))
             receipts = submitter.receipts
             logging.info("BATCH active=%d planned=%d attempted_services=%d installed=%d interrupted=%s stop=%s",
                          sum(s.status for s in state['services'].values()), len(state.get("all_routes", {})),

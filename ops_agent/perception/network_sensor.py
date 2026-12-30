@@ -19,6 +19,8 @@ def classify_events(events, known):
                 or event["type"] == "service_state_changed"):
             # A full yield supersedes any individual stale-link markers.
             return True, {"*"}
+        if payload.get("event") == "link_up" or payload.get("state") == "online":
+            changes.add("@recovery")
         if payload.get("event") == "param_change":
             changes.add(payload["linkId"])
     return wake, changes

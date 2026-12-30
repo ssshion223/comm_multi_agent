@@ -1,6 +1,7 @@
 """Hierarchical simple-path label traversal with monotone QoS pruning."""
 from dataclasses import replace
 from .quality import Quality
+from .fallback_finder import FallbackFinder
 import math
 import logging
 from .access import endpoint_access, allowed_link
@@ -96,12 +97,88 @@ class PathFinder:
             if not service.status:
                 continue
             result = self._compute_service(service)
+            info = service.switch_info or {}
+            hints = list(info.get('recovery_paths', ()))
+            if info.get('rollback'):
+                hints.append(info['rollback'])
+            for key in hints:
+                back = self._validate_return(service, key)
+                if back and not any(p.link_ids == back.link_ids for p in result.paths):
+                    result.paths.append(back)
+            if (not state.get('impacts') and info.get('prior_bad') and not info.get('watching')
+                    and not info.get('rollback') and service.paths and service.qos_meet is False):
+                self._explore(result, pressure.guard)
             result.paths = sorted(
-                (replace(p, score=p.score - pressure.dynamic_score(sid, p))
+                (replace(p, score=p.score - pressure.dynamic_score(sid, p) - pressure.guard.bias(sid, p))
                  for p in result.paths),
                 key=lambda p: (-p.score, p.resource_cost, p.link_ids))
             candidates.append(result)
         return {'candidates': candidates}
+
+    def _validate_return(self, service, key):
+        """Rebuild even a prior full-graph route against current OPS bindings."""
+        t = self.topology
+        nodes = [service.src_node_id]
+        links = tuple(key.split('/'))
+        q = QoS(0, 0, math.inf, 0, 0)
+        if not t.nodes[nodes[0]].online:
+            return None
+        resources = []
+        for lid in links:
+            e = t.links.get(lid)
+            a = nodes[-1]
+            if (not e or not e.up or a not in (e.src_node_id, e.dst_node_id)
+                    or not allowed_link(t, service, lid)):
+                return None
+            b = e.dst_node_id if a == e.src_node_id else e.src_node_id
+            if b in nodes or not t.nodes[b].online:
+                return None
+            nodes.append(b)
+            resources.append(t.directed_key(lid, a, b))
+            q = self._extend(q, t.directed_qos(lid, a, b, self.link_res))
+        if nodes[-1] == service.dst_node_id and self._feasible(q, service.requirement):
+            return CandidatePath(tuple(nodes), links, q, self._score(q, service.requirement),
+                                 service.requirement.bandwidth_bps*len(links), tuple(resources))
+        return None
+
+    def _explore(self, result, guard):
+        """Bounded search off the current corridor. Keep mandatory access hops."""
+        s = result.service
+        sid = s.service_id
+        old = guard.old[sid]
+        avoid = {rid for rid in old if all(self.topology.nodes[n].kind == 'ground'
+                 for n in (self.topology.links[rid[4:]].src_node_id,
+                           self.topology.links[rid[4:]].dst_node_id))}
+        if not avoid:
+            return
+        exposed = avoid & guard.hot[sid]
+        if exposed:
+            avoid = exposed
+        pivot = max(avoid, key=lambda rid: (self.topology.links[rid[4:]].link_qos.delay_ms, rid))
+        blocked = s.switch_info.get('blocked', {})
+        if any(pivot not in p.resource_ids and '/'.join(p.link_ids) not in blocked
+               and guard.bias(sid, p) < 0 for p in result.paths):
+            return
+        try:
+            search = FallbackFinder(self.topology, s, residual=self.link_res, avoid={pivot})
+        except ValueError:
+            return
+        known = {p.link_ids for p in result.paths}
+        extra = 0
+        while search.stack and search.expanded < 500 and extra < 4:
+            count = len(search.found)
+            search.advance(500, stop_after_first=True)
+            if len(search.found) == count:
+                break
+            links = next(reversed(search.found))
+            if links in known or '/'.join(links) in blocked:
+                continue
+            p = self._validate_return(s, '/'.join(links))
+            if p:
+                result.paths.append(p)
+                extra += 1
+        if extra:
+            logging.info("SWITCH_EXPLORE service=%s avoid=%s extra=%s", sid, pivot, extra)
 
     def _compute_service(self, service: Service) -> CandidateResult:
         t = self.topology

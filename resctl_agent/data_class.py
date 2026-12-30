@@ -81,6 +81,7 @@ class Service:
     path_history: dict[str, dict[str, float]] | None = None
     stable_path: bool = False
     cooldown: bool = False
+    switch_info: dict | None = None
 
 class RoutingInput(TypedDict):
     # pos-{link_id}: src -> dst; neg-{link_id}: dst -> src, in bit/s.

@@ -17,7 +17,7 @@ def _loss_cost(loss):
 
 class FallbackFinder:
     def __init__(self, topology, service, seeds=(), *, clusters=None,
-                 residual=None, protected_load=None, extra_load=None):
+                 residual=None, protected_load=None, extra_load=None, avoid=()):
         self.topology, self.service = topology, service
         self.found = {p.link_ids: p for p in seeds}
         self.expanded = self.expansions = self.pruned_bounds = 0
@@ -41,6 +41,8 @@ class FallbackFinder:
             q = link.link_qos
             for a, b in ((link.src_node_id, link.dst_node_id), (link.dst_node_id, link.src_node_id)):
                 rid = topology.directed_key(lid, a, b)
+                if rid in avoid:
+                    continue
                 pl = protected_load.get(rid, 0)
                 overload = max(0, pl + extra_load.get(rid, 0) + demand - residual[rid])
                 # Metric 1 bounds static API admission, not receiver EWMA.
