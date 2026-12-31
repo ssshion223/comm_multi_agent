@@ -16,6 +16,7 @@ class PerceptionWorkflow:
         self._sync_lock = asyncio.Lock()
         # A background sync can drain a link event before the planning sync.
         self._pending_links: set[str] = set()
+        self._pending_affected_services: set[str] = set()
         self.graph = self._build_graph()
     def _initial_perception(self, state: PerceptionGraphState):
         try:
@@ -43,9 +44,60 @@ class PerceptionWorkflow:
             self.network_sensor.start_event_poll()
             logging.info("OPS data loaded; QoS retry and event polling started")
 
+    @staticmethod
+    def _affected_services(events, topology, services):
+        """Resolve services affected by events before applying the event batch."""
+        affected: set[str] = set()
+        for event in events:
+            event_type = event["type"]
+            payload = event.get("payload") or {}
+
+            if event_type == "link_state_changed":
+                if payload.get("event") != "link_down":
+                    continue
+                link_id = payload.get("linkId")
+                affected.update(
+                    service_id
+                    for service_id, service in services.items()
+                    if service.status and link_id in service.paths
+                )
+                continue
+
+            if event_type == "node_state_changed":
+                if payload.get("state") != "offline":
+                    continue
+                node_id = payload.get("nodeId")
+                incident_links = {
+                    link_id
+                    for link_ids in topology.adjacency.get(node_id, {}).values()
+                    for link_id in link_ids
+                }
+                affected.update(
+                    service_id
+                    for service_id, service in services.items()
+                    if service.status and (
+                        node_id in (service.src_node_id, service.dst_node_id)
+                        or not incident_links.isdisjoint(service.paths)
+                    )
+                )
+                continue
+
+            if event_type == "service_state_changed":
+                service_id = payload.get("serviceId")
+                if (payload.get("status") == "running" and service_id
+                        and service_id not in services):
+                    affected.add(service_id)
+
+        return affected
+
     def _sync_net_state(self, state: PerceptionGraphState):
         try:
             events = self.network_sensor.drain_events()
+            self._pending_affected_services.update(self._affected_services(
+                events,
+                self.topology_manager.topology,
+                self.link_budget_analyzer.services_snapshot(),
+            ))
             self._pending_links.update(
                 event["payload"]["linkId"] for event in events
                 if event["type"] == "link_state_changed"
@@ -95,6 +147,7 @@ class PerceptionWorkflow:
                 clusters_graph=self.topology_manager.cluster_graph,
                 services=self._test_services,
                 affected_link_list=sorted(self._pending_links),
+                affected_service_ids=sorted(self._pending_affected_services),
             )
             return {
                 "snapshot": snapshot,
@@ -145,6 +198,7 @@ class PerceptionWorkflow:
                 })
                 if not background and result.get("snapshot") and not result.get("error"):
                     self._pending_links.clear()
+                    self._pending_affected_services.clear()
                 return result
         except Exception as error:
             action = "initial perception" if initialize else "sync net state"
