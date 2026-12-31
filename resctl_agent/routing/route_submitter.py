@@ -26,7 +26,6 @@ def reset_runtime_state():
 class JsonTransport(Protocol):
     def post_json(self, path: str, body: dict) -> dict: ...
     def get_json(self, path: str, *, timeout: float | None = None) -> dict: ...
-    def start_service_probe(self, service_ids: Sequence[str]) -> None: ...
     def post_operation(self, should_stop, should_interrupt): ...
 
 
@@ -42,28 +41,6 @@ class RouteSubmitter:
         self.request_ids: dict[str, str] = {}
         self.result: PlanningResult | None = None
         self.submission_stop_code: int | None = None
-
-    def _start_service_probe(self, services):
-        starter = getattr(self.client, 'start_service_probe', None)
-        if starter is None:
-            return
-        ordered = sorted(services, key=lambda service: service.service_id)
-        running_tests = [
-            service.service_id for service in ordered
-            if service.status and service.service_id.startswith('TSV')
-        ]
-        running_any = [
-            service.service_id for service in ordered if service.status
-        ]
-        all_tests = [
-            service.service_id for service in ordered
-            if service.service_id.startswith('TSV')
-        ]
-        candidates = running_tests + running_any + all_tests + [
-            service.service_id for service in ordered
-        ]
-        if candidates:
-            starter(candidates)
 
     @contextmanager
     def _post_slot(self, should_stop, should_interrupt):
@@ -217,7 +194,6 @@ class RouteSubmitter:
         by_id = {s.service_id: s for s in services}
         if len(by_id) != len(services):
             raise ValueError('Duplicate service_id')
-        self._start_service_probe(services)
         routes = dict(result.accepted)
         if fallback is not None:
             if routes.keys() & fallback.routes.keys():

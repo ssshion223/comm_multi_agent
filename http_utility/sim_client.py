@@ -69,22 +69,12 @@ class SimClient:
             _service_gate: bool = True,
     ):
         if _service_gate and _is_service_query_path(path):
-            started = time.monotonic()
             with self._operation_scheduler.service_read_batch():
-                response = self._get_json_unlocked(
+                return self._get_json_unlocked(
                     path,
                     params,
                     timeout=timeout,
                 )
-                if (
-                        _is_services_list_path(path)
-                        and isinstance(response, dict)
-                        and response.get("code") == 0
-                ):
-                    self._operation_scheduler.note_service_read(
-                        time.monotonic() - started
-                    )
-            return response
         return self._get_json_unlocked(path, params, timeout=timeout)
 
     def _get_json_unlocked(
@@ -160,15 +150,6 @@ class SimClient:
         if errors:
             raise next(iter(errors.values()))
         return results
-
-    def start_service_probe(self, service_ids):
-        self._operation_scheduler.start(service_ids)
-
-    def seed_service_probe(self, service_ids):
-        self._operation_scheduler.seed_candidates(service_ids)
-
-    def finish_service_initialization(self):
-        self._operation_scheduler.finish_initialization()
 
     def attach_event_stream(self):
         with self._path_change_condition:
@@ -252,11 +233,6 @@ class SimClient:
             timeout=self._timeout if timeout is None else timeout,
             _service_gate=False,
         )
-        if (
-                response.get("code") == 0
-                and (response.get("data") or {}).get("status") != "running"
-        ):
-            self._operation_scheduler.rotate_probe(service_id)
         return response
 
     def get_service_details_many_partial(
@@ -316,8 +292,3 @@ def _is_service_query_path(path: str) -> bool:
     return parts == ["services"] or (
         len(parts) == 2 and parts[0] == "services"
     )
-
-
-def _is_services_list_path(path: str) -> bool:
-    clean = path.split("?", 1)[0].split("#", 1)[0].strip("/")
-    return clean == "services"
